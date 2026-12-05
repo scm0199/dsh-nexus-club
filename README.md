@@ -1,5 +1,7 @@
 # Nexus Club for DeepSeek Harness
 
+![Nexus Club 封面](https://raw.githubusercontent.com/scm0199/dsh-nexus-club/main/assets/nexus-cover.png)
+
 从 DeepSeek Harness 侧栏打开 Nexus Club。适用版本为 `0.2.2-rc.5`。
 
 ## 安装
