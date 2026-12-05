@@ -1,0 +1,444 @@
+window.__ModuleLoader__.load({
+  id: '@local/dsh-nexus-club',
+  factory(require) {
+    const { createElement: h, useLayoutEffect, useRef } = require('react');
+    const panelId = 'dsh-nexus-club';
+    const panelLabel = 'nexusclub';
+    const defaultOrigin = 'https://47.82.182.133';
+    const allowedOrigins = [defaultOrigin, 'https://47.82.182.133:8443'];
+    const accountUrl = defaultOrigin + '/account?host=dsh';
+
+    const personalAgentChannel = 'nexus-club-personal-v1';
+
+    const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+    const accountPattern = new RegExp(`^nexus:${uuid}$`);
+    const sessionPattern = new RegExp(`^session-${uuid}$`);
+    const uuidPattern = new RegExp(`^${uuid}$`);
+    const textPartSize = 4000;
+    const historyPageSize = 100;
+    const historyPageLimit = 10;
+
+    function unwrap(result, operation) {
+      if (result?.ok !== true) {
+        const code = result?.error?.code;
+        const label = typeof code === 'string' && /^[a-z][a-z0-9/-]{0,64}$/.test(code) ? code : 'rejected';
+        throw new Error(`${operation}: ${label}`);
+      }
+      return result.value;
+    }
+
+    function textOf(content) {
+      if (!Array.isArray(content)) return '';
+      return content.filter(part => part?.type === 'text' && typeof part.text === 'string')
+        .map(part => part.text).join('\n');
+    }
+
+    function projectTimeline(publish) {
+      let pendingReply;
+      return (event, live = false) => {
+        const { type, data, seq, time, surfaceOp } = event;
+        if (type === 'assistant/message') {
+          const text = textOf(data.message?.content);
+          pendingReply = !data.interrupted && text.trim() ? { turn: data.turn, text } : undefined;
+          return;
+        }
+
+        let author;
+        let text;
+        if (type === 'user/message' && data.source?.kind === 'user'
+            && (surfaceOp === 'append' || surfaceOp === undefined)) {
+          author = 'human';
+          text = textOf(data.content);
+        } else if (type === 'turn/end') {
+          if (pendingReply?.turn === data.turn && ['completed', 'max-tokens'].includes(data.reason?.kind)) {
+            author = 'agent';
+            text = pendingReply.text;
+          }
+          pendingReply = undefined;
+          if (live && ['error', 'blocked', 'aborted'].includes(data.reason?.kind)) {
+            publish({ type: 'host-turn-incomplete', reason: data.reason.kind });
+          }
+        }
+
+        if (!author || !text?.trim() || !Number.isSafeInteger(seq)) return;
+        const createdAt = new Date(time);
+        if (Number.isNaN(createdAt.valueOf())) return;
+        for (let offset = 0; offset < text.length; offset += textPartSize) {
+          publish({
+            type: 'host-entry', seq, author, created_at: createdAt.toISOString(),
+            part: offset / textPartSize, text: text.slice(offset, offset + textPartSize),
+            last: offset + textPartSize >= text.length,
+          });
+        }
+      };
+    }
+
+    async function restoreHistory(session, address, opening, signal, consume) {
+      const pages = [opening.records];
+      let { records, hasMore } = opening;
+      while (hasMore && pages.length < historyPageLimit) {
+        const beforeSeq = records[0]?.event.seq;
+        if (!Number.isSafeInteger(beforeSeq)) throw new Error('Harness returned an empty history page.');
+        const page = unwrap(await session.events({
+          address, beforeSeq, throughSeq: opening.cursor, maxMessages: historyPageSize,
+        }, signal), 'events');
+        if (page.records[0]?.event.seq >= beforeSeq) throw new Error('Harness history did not advance.');
+        ({ records, hasMore } = page);
+        pages.push(records);
+      }
+      for (const page of pages.reverse()) {
+        for (const record of page) consume(record.event);
+      }
+    }
+
+    async function ensureSession(session, window, storage, key, signal, getWorkspaceId) {
+      const ensure = async () => {
+        signal.throwIfAborted();
+        let sessionId = storage.getItem(key);
+        if (sessionId === null) {
+          sessionId = `session-${window.crypto.randomUUID()}`;
+          // Save the locally generated ID first so a retry can reopen the same Session.
+          storage.setItem(key, sessionId);
+        }
+        if (!sessionPattern.test(sessionId)) throw new Error('Club Session bookmark is invalid.');
+        const current = unwrap(await session.projections({ sessionId }, signal), 'projections');
+        if (current === null) {
+          const workspaceId = await getWorkspaceId?.(window, signal);
+          signal.throwIfAborted();
+          const created = unwrap(await session.create(workspaceId ? { sessionId, workspaceId } : { sessionId }), 'create');
+          if (created.sessionId !== sessionId) throw new Error('Harness created another Session.');
+        }
+        if (current === null || current.values?.title === null) {
+          unwrap(await session.rename({ sessionId, title: 'Nexus Club' }), 'rename');
+        }
+        return sessionId;
+      };
+      if (window.navigator?.locks) return window.navigator.locks.request(key, { signal }, ensure);
+      return ensure();
+    }
+
+    function mountPersonalAgent({ frame, session, allowedOrigins, storage, contextClient, getWorkspaceId }) {
+      const window = frame.ownerDocument.defaultView;
+      const origins = new Set(allowedOrigins ?? []);
+      for (const origin of origins) {
+        const url = new URL(origin);
+        if (url.protocol !== 'https:' || origin !== url.origin) {
+          throw new Error('The Club panel requires an exact HTTPS origin.');
+        }
+      }
+      const supported = ['projections', 'create', 'rename', 'events', 'follow', 'prompt']
+        .every(method => typeof session?.[method] === 'function');
+      let binding;
+
+      function publish(bound, payload) {
+        if (binding !== bound || bound.signal.aborted || frame.contentWindow !== bound.source) return;
+        bound.source.postMessage({
+          ...payload, channel: personalAgentChannel, accountId: bound.accountId, channelId: bound.channelId,
+          ...(bound.pageId === undefined ? {} : { pageId: bound.pageId }),
+        }, bound.origin);
+      }
+
+      function savedBookmark(bound) {
+        try {
+          return (storage ?? window.localStorage).getItem(bound.key);
+        } catch {
+          return null;
+        }
+      }
+
+      function readContext(bound, request, signal) {
+        const { requestId, conversationId, before, limit } = request;
+        if (signal.aborted || !uuidPattern.test(requestId) || bound.contextReads.has(requestId)) {
+          return Promise.reject(new Error('Club conversation history unavailable.'));
+        }
+        return new Promise((resolve, reject) => {
+          const finish = (result) => {
+            window.clearTimeout(timer);
+            signal.removeEventListener('abort', cancel);
+            bound.contextReads.delete(requestId);
+            if (result === undefined) reject(new Error('Club conversation history unavailable.'));
+            else resolve(result);
+          };
+          const cancel = () => finish(undefined);
+          const timer = window.setTimeout(cancel, 9_000);
+          bound.contextReads.set(requestId, finish);
+          signal.addEventListener('abort', cancel, { once: true });
+          publish(bound, { type: 'context-read', requestId, conversationId, before, limit });
+        });
+      }
+
+      async function connect(bound) {
+        if (!supported || !['unbound', 'error'].includes(bound.state)) return;
+        bound.state = 'connecting';
+        publish(bound, { type: 'status', binding: bound.state });
+        let operation = 'prepare bookmark';
+        let contextController;
+        try {
+          bound.sessionId = await ensureSession(session, window, storage ?? window.localStorage,
+            bound.key, bound.signal, getWorkspaceId);
+          bound.signal.throwIfAborted();
+          const address = { kind: 'session', sessionId: bound.sessionId };
+          operation = 'follow Session';
+          const consume = projectTimeline(payload => publish(bound, payload));
+          for await (const packet of session.follow({ address, maxMessages: historyPageSize }, bound.signal)) {
+            if (packet.type === 'snapshot') {
+              operation = 'restore Session';
+              publish(bound, { type: 'host-reset' });
+              await restoreHistory(session, address, packet, bound.signal, consume);
+              bound.signal.throwIfAborted();
+              bound.state = 'connected';
+              publish(bound, { type: 'host-ready' });
+              if (contextClient && bound.pageId && !contextController) {
+                contextController = new AbortController();
+                const signal = AbortSignal.any([bound.signal, contextController.signal]);
+                void contextClient({ window, accountId: bound.accountId, sessionId: bound.sessionId, signal,
+                  read: (request, requestSignal) => readContext(bound, request, requestSignal),
+                  onCollaboration: (collaborate, protocol) => {
+                    bound.collaborate = collaborate;
+                    publish(bound, { type: 'collaboration-ready', active: Boolean(collaborate), protocol });
+                  },
+                }).catch(() => {
+                  if (!signal.aborted) window.console?.warn('Club conversation tool disconnected.');
+                });
+              }
+            } else if (packet.type === 'event' && bound.state === 'connected') {
+              consume(packet.event, true);
+            }
+          }
+        } catch (error) {
+          if (!bound.signal.aborted) {
+            const details = typeof error?.message === 'string' &&
+              /^(projections|create|rename|events): [a-z][a-z0-9/-]{0,64}$/.test(error.message)
+              ? error.message : error?.name;
+            window.console?.warn('Club personal Session connection failed.', operation, details);
+          }
+        } finally {
+          contextController?.abort();
+          bound.state = 'error';
+          publish(bound, { type: 'status', binding: bound.state });
+        }
+      }
+
+      async function prompt(bound, clientId, text) {
+        if (bound.state !== 'connected' || bound.pending.has(clientId)) return;
+        bound.pending.add(clientId);
+        try {
+          const receipt = unwrap(await session.prompt({
+            sessionId: bound.sessionId, requestId: clientId, mode: 'queue',
+            content: [{ type: 'text', text }],
+          }, bound.signal), 'prompt');
+          if (receipt?.accepted !== true) throw new Error('Harness did not accept the message.');
+          publish(bound, { type: 'host-ack', client_id: clientId });
+        } catch {
+          publish(bound, { type: 'host-error', client_id: clientId });
+        } finally {
+          bound.pending.delete(clientId);
+        }
+      }
+
+      async function collaborate(bound, requestId, job) {
+        if (!bound.collaborate || bound.collaborationRequests.has(requestId)) return;
+        bound.collaborationRequests.add(requestId);
+        try {
+          const result = await bound.collaborate(job);
+          publish(bound, { type: 'collaboration-result', requestId, result });
+        } catch {
+          publish(bound, { type: 'collaboration-result', requestId, result: { unavailable: true } });
+        } finally {
+          bound.collaborationRequests.delete(requestId);
+        }
+      }
+
+      function receive({ source, origin, data }) {
+        if (source !== frame.contentWindow || !origins.has(origin) || data?.channel !== personalAgentChannel
+            || typeof data.accountId !== 'string' || !accountPattern.test(data.accountId)) return;
+
+        if (data.type === 'hello') {
+          if (data.pageId !== undefined) {
+            if (typeof data.pageId !== 'string' || !uuidPattern.test(data.pageId)) return;
+            if (binding?.pageId === data.pageId && binding.source === source && binding.origin === origin
+                && binding.accountId === data.accountId) return;
+          }
+          binding?.controller.abort();
+          const controller = new AbortController();
+          binding = {
+            source, origin, controller, signal: controller.signal, pending: new Set(), contextReads: new Map(),
+            collaborationRequests: new Set(),
+            accountId: data.accountId, channelId: window.crypto.randomUUID(), pageId: data.pageId,
+            key: `nexus-club-personal-session:${data.accountId}`,
+            state: supported ? 'unbound' : 'unavailable',
+          };
+          publish(binding, { type: 'available', binding: binding.state });
+          if (supported && savedBookmark(binding) !== null) void connect(binding);
+          return;
+        }
+
+        if (!binding || binding.origin !== origin || binding.source !== source
+            || binding.accountId !== data.accountId || binding.channelId !== data.channelId) return;
+
+        if (data.type === 'attach') {
+          void connect(binding);
+        } else if (data.type === 'context-result' && binding.pageId && data.pageId === binding.pageId) {
+          binding.contextReads.get(data.requestId)?.(data.result);
+        } else if (data.type === 'collaboration-request' && binding.pageId && data.pageId === binding.pageId &&
+                   typeof data.requestId === 'string' && uuidPattern.test(data.requestId)) {
+          void collaborate(binding, data.requestId, data.job);
+        } else if (data.type === 'prompt' && typeof data.client_id === 'string'
+                   && uuidPattern.test(data.client_id) && typeof data.text === 'string'
+                   && data.text.trim() && data.text.length <= textPartSize) {
+          void prompt(binding, data.client_id, data.text);
+        }
+      }
+
+      window.addEventListener('message', receive);
+      return () => {
+        window.removeEventListener('message', receive);
+        binding?.controller.abort();
+        binding = undefined;
+      };
+    }
+
+    const clubContextPollMs = 700;
+    const clubContextRetryMs = 2500;
+
+    function waitForClubContextPoll(signal, delay = clubContextPollMs) {
+      return new Promise((resolve, reject) => {
+        signal.throwIfAborted();
+        const cancel = () => {
+          clearTimeout(timer);
+          reject(signal.reason);
+        };
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', cancel);
+          resolve();
+        }, delay);
+        signal.addEventListener('abort', cancel, { once: true });
+      });
+    }
+
+    function clubHostPost(window) {
+      const endpoint = new URL('api/nexus-club-context', window.document.baseURI);
+      const transport = window.__DSH_TRANSPORT__;
+      const nativeFetch = transport?.fetch?.bind(transport);
+      const page = new URL(window.location.href);
+      const desktop = endpoint.protocol === 'dsh-app:' && endpoint.host === 'app';
+      if (endpoint.protocol !== page.protocol || endpoint.host !== page.host ||
+          endpoint.username || endpoint.password ||
+          (!nativeFetch && !desktop && !['http:', 'https:'].includes(endpoint.protocol))) {
+        throw new Error('Club context requires the Harness host connection.');
+      }
+      const send = nativeFetch ?? window.fetch.bind(window);
+
+      return async (payload, requestSignal) => {
+        requestSignal.throwIfAborted();
+        const response = await send(endpoint.href, {
+          method: 'POST',
+          credentials: 'same-origin',
+          redirect: 'error',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: requestSignal,
+        });
+        if (!response.ok) throw new Error(`Club context request failed (${response.status}).`);
+        return response.json();
+      };
+    }
+
+    async function getClubWorkspaceId(window, signal) {
+      const { workspaceId } = await clubHostPost(window)({ operation: 'workspace' }, signal);
+      if (typeof workspaceId !== 'string' || !workspaceId || workspaceId.length > 128) {
+        throw new Error('Harness did not return the Nexus Club workspace.');
+      }
+      return workspaceId;
+    }
+
+    async function startClubContextClient({ window, accountId, sessionId, signal, read, onCollaboration }) {
+      const post = clubHostPost(window);
+      while (!signal.aborted) {
+        const connection = new AbortController();
+        const connectionSignal = AbortSignal.any([signal, connection.signal]);
+        let token;
+        try {
+          const binding = await post({ operation: 'bind', accountId, sessionId }, connectionSignal);
+          if (typeof binding?.token !== 'string' || !binding.token) {
+            throw new Error('Harness did not bind the Club context reader.');
+          }
+          token = binding.token;
+          if (binding.collaboration === 'nexus-network-v2') {
+            onCollaboration?.((job) => post({ operation: 'collaborate', token, job },
+              AbortSignal.any([connectionSignal, AbortSignal.timeout(34_000)])), binding.collaboration);
+          }
+
+          while (!connectionSignal.aborted) {
+            const pending = await post({ operation: 'take', token }, connectionSignal);
+            if (pending?.request === null) {
+              await waitForClubContextPoll(connectionSignal);
+              continue;
+            }
+            const request = pending?.request;
+            if (typeof request?.requestId !== 'string' || !request.requestId) {
+              throw new Error('Harness returned an invalid Club context request.');
+            }
+            const result = await read(request, connectionSignal).catch(() => ({
+              kind: 'error', error: 'history-unavailable',
+            }));
+            await post({ operation: 'complete', token, requestId: request.requestId, result }, connectionSignal);
+          }
+        } catch {
+          // A transient local Host failure should not leave collaboration inactive for the entire panel session.
+        } finally {
+          connection.abort();
+          onCollaboration?.(undefined);
+          if (token) {
+            try {
+              await post({ operation: 'unbind', token }, AbortSignal.timeout(1500));
+            } catch {
+              // The local Host may already be shutting down.
+            }
+          }
+        }
+        if (!signal.aborted) await waitForClubContextPoll(signal, clubContextRetryMs).catch(() => {});
+      }
+    }
+
+    function ClubIcon({ size = 16 } = {}) {
+      return h('svg', {
+        width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': true, focusable: false,
+      }, h('rect', { x: 0, y: 0, width: 24, height: 24, rx: 5, fill: '#25272c' }),
+      h('path', {
+        d: 'M4.5 7.3c0-1.2 1.3-1.7 2.2-1L12 10.5l5.3-4.2c.9-.7 2.2-.2 2.2 1v9.4c0 1.2-1.3 1.7-2.2 1L12 13.5l-5.3 4.2c-.9.7-2.2.2-2.2-1V7.3Z',
+        fill: '#fff',
+      }));
+    }
+
+    function ClubPanel({ session }) {
+      const frame = useRef(null);
+      useLayoutEffect(() => mountPersonalAgent({
+        frame: frame.current, session, allowedOrigins, contextClient: startClubContextClient,
+        getWorkspaceId: getClubWorkspaceId,
+      }), [session]);
+      return h('iframe', {
+        ref: frame,
+        src: accountUrl,
+        title: panelLabel,
+        style: { width: '100%', height: '100%', minHeight: 0, border: 0 },
+        referrerPolicy: 'no-referrer',
+        sandbox: 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox',
+        allow: 'clipboard-write',
+      });
+    }
+
+    return {
+      inject: ['slots', 'remote', 'remote.session'],
+      apply(ctx) {
+        const session = ctx.remote.session;
+        ctx.slots.inject('main', () => ctx.slots.register(
+          { name: 'main', key: panelId }, () => h(ClubPanel, { session }),
+        ));
+        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(
+          { name: 'sidebar.panellist', id: panelId, order: 5, label: () => panelLabel }, ClubIcon,
+        ));
+      },
+    };
+  },
+});
