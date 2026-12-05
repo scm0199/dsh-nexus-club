@@ -7,6 +7,7 @@ window.__ModuleLoader__.load({
     const defaultOrigin = 'https://47.82.182.133';
     const allowedOrigins = [defaultOrigin, 'https://47.82.182.133:8443'];
     const accountUrl = defaultOrigin + '/account?host=dsh';
+    const panelSize = { width: '100%', height: '100%', minHeight: 0 };
 
     const personalAgentChannel = 'nexus-club-personal-v1';
 
@@ -276,7 +277,12 @@ window.__ModuleLoader__.load({
         if (!binding || binding.origin !== origin || binding.source !== source
             || binding.accountId !== data.accountId || binding.channelId !== data.channelId) return;
 
-        if (data.type === 'attach') {
+        if (data.type === 'detach' && binding.pageId && data.pageId === binding.pageId) {
+          const detached = binding;
+          publish(detached, { type: 'detached' });
+          binding = undefined;
+          detached.controller.abort();
+        } else if (data.type === 'attach') {
           void connect(binding);
         } else if (data.type === 'context-result' && binding.pageId && data.pageId === binding.pageId) {
           binding.contextReads.get(data.requestId)?.(data.result);
@@ -411,29 +417,78 @@ window.__ModuleLoader__.load({
       }));
     }
 
-    function ClubPanel({ session }) {
-      const frame = useRef(null);
-      useLayoutEffect(() => mountPersonalAgent({
-        frame: frame.current, session, allowedOrigins, contextClient: startClubContextClient,
-        getWorkspaceId: getClubWorkspaceId,
-      }), [session]);
-      return h('iframe', {
-        ref: frame,
-        src: accountUrl,
-        title: panelLabel,
-        style: { width: '100%', height: '100%', minHeight: 0, border: 0 },
-        referrerPolicy: 'no-referrer',
-        sandbox: 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox',
-        allow: 'clipboard-write',
-      });
+    function createPanel(session) {
+      let frame;
+      let parking;
+      let unbind;
+      let disposed = false;
+
+      function releaseFrame() {
+        unbind?.();
+        unbind = undefined;
+        frame?.remove();
+        frame = undefined;
+      }
+
+      return {
+        mount(slot) {
+          if (disposed) return;
+          const document = slot.ownerDocument;
+          if (frame?.isConnected && typeof slot.moveBefore === 'function') {
+            slot.moveBefore(frame, null);
+          } else {
+            releaseFrame();
+            frame = document.createElement('iframe');
+            frame.title = panelLabel;
+            Object.assign(frame.style, panelSize, { display: 'block', border: '0' });
+            frame.referrerPolicy = 'no-referrer';
+            frame.setAttribute('sandbox',
+              'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox');
+            frame.setAttribute('allow', 'clipboard-write');
+            unbind = mountPersonalAgent({
+              frame, session, allowedOrigins, contextClient: startClubContextClient,
+              getWorkspaceId: getClubWorkspaceId,
+            });
+            frame.src = accountUrl;
+            slot.append(frame);
+          }
+          return () => {
+            if (frame?.parentNode !== slot) return;
+            if (!slot.isConnected || typeof slot.moveBefore !== 'function') {
+              releaseFrame();
+              return;
+            }
+            if (!parking) {
+              parking = document.createElement('div');
+              parking.hidden = true;
+              document.body.append(parking);
+            }
+            // A normal append would reload the iframe, interrupting its peer connection.
+            parking.moveBefore(frame, null);
+          };
+        },
+        dispose() {
+          disposed = true;
+          releaseFrame();
+          parking?.remove();
+          parking = undefined;
+        },
+      };
+    }
+
+    function ClubPanel({ panel }) {
+      const slot = useRef(null);
+      useLayoutEffect(() => panel.mount(slot.current), [panel]);
+      return h('div', { ref: slot, style: panelSize });
     }
 
     return {
       inject: ['slots', 'remote', 'remote.session'],
       apply(ctx) {
-        const session = ctx.remote.session;
+        const panel = createPanel(ctx.remote.session);
+        ctx.effect(() => () => panel.dispose());
         ctx.slots.inject('main', () => ctx.slots.register(
-          { name: 'main', key: panelId }, () => h(ClubPanel, { session }),
+          { name: 'main', key: panelId }, () => h(ClubPanel, { panel }),
         ));
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(
           { name: 'sidebar.panellist', id: panelId, order: 5, label: () => panelLabel }, ClubIcon,
