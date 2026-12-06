@@ -4,6 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useLayoutEffect, useRef } = require('react');
     const panelId = 'dsh-nexus-club';
     const panelLabel = 'nexusclub';
+    const pluginVersion = "0.12.0";
     const defaultOrigin = 'https://47.82.182.133';
     const allowedOrigins = [defaultOrigin, 'https://47.82.182.133:8443'];
     const accountUrl = defaultOrigin + '/account?host=dsh';
@@ -18,6 +19,16 @@ window.__ModuleLoader__.load({
     const textPartSize = 4000;
     const historyPageSize = 100;
     const historyPageLimit = 10;
+    const diagnosticLimit = 96;
+    const diagnosticStages = new Set(['host', 'adapter', 'model']);
+    const diagnosticOutcomes = new Set([
+      'started', 'unready', 'unavailable', 'busy', 'invalid-request', 'success',
+      'needs-confirmation', 'declined', 'timeout', 'cancelled', 'provider-error', 'incomplete', 'unparseable',
+    ]);
+
+    function isUuid(value) {
+      return typeof value === 'string' && uuidPattern.test(value);
+    }
 
     function unwrap(result, operation) {
       if (result?.ok !== true) {
@@ -118,7 +129,9 @@ window.__ModuleLoader__.load({
       return ensure();
     }
 
-    function mountPersonalAgent({ frame, session, allowedOrigins, storage, contextClient, getWorkspaceId }) {
+    function mountPersonalAgent({
+      frame, session, allowedOrigins, storage, contextClient, getWorkspaceId, pluginVersion,
+    }) {
       const window = frame.ownerDocument.defaultView;
       const origins = new Set(allowedOrigins ?? []);
       for (const origin of origins) {
@@ -237,13 +250,39 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function recordDiagnostic(bound, job, requestId, diagnostic) {
+        if (bound.signal.aborted || !isUuid(job?.conversationId) || !diagnosticStages.has(diagnostic?.stage)
+            || !diagnosticOutcomes.has(diagnostic?.outcome)) return;
+        const { stage, outcome, durationMs } = diagnostic;
+        const row = {
+          time: new Date().toISOString(), stage, outcome, requestId,
+          ...(isUuid(job.sourceId) ? { sourceId: job.sourceId } : {}),
+          ...(Number.isSafeInteger(durationMs) && durationMs >= 0 ? { durationMs } : {}),
+        };
+        bound.diagnostics.push({ conversationId: job.conversationId, row });
+        if (bound.diagnostics.length > diagnosticLimit) bound.diagnostics.shift();
+      }
+
       async function collaborate(bound, requestId, job) {
-        if (!bound.collaborate || bound.collaborationRequests.has(requestId)) return;
+        if (bound.collaborationRequests.has(requestId)) return;
+        const started = performance.now();
+        const record = diagnostic => recordDiagnostic(bound, job, requestId, diagnostic);
+        const done = outcome => record({ stage: 'host', outcome, durationMs: Math.round(performance.now() - started) });
+        if (bound.state !== 'connected' || !bound.collaborate) {
+          done('unready');
+          publish(bound, { type: 'collaboration-result', requestId, result: { unavailable: true } });
+          return;
+        }
         bound.collaborationRequests.add(requestId);
+        record({ stage: 'host', outcome: 'started' });
         try {
-          const result = await bound.collaborate(job);
+          const result = await bound.collaborate(job, requestId, record);
+          const outcome = result?.unavailable || result == null ? 'unavailable'
+            : result.confirmation ? 'needs-confirmation' : result.text === null ? 'declined' : 'success';
+          done(outcome);
           publish(bound, { type: 'collaboration-result', requestId, result });
-        } catch {
+        } catch (error) {
+          done(error?.name === 'TimeoutError' ? 'timeout' : error?.name === 'AbortError' ? 'cancelled' : 'unavailable');
           publish(bound, { type: 'collaboration-result', requestId, result: { unavailable: true } });
         } finally {
           bound.collaborationRequests.delete(requestId);
@@ -264,12 +303,13 @@ window.__ModuleLoader__.load({
           const controller = new AbortController();
           binding = {
             source, origin, controller, signal: controller.signal, pending: new Set(), contextReads: new Map(),
-            collaborationRequests: new Set(),
+            collaborationRequests: new Set(), diagnostics: [],
             accountId: data.accountId, channelId: window.crypto.randomUUID(), pageId: data.pageId,
             key: `nexus-club-personal-session:${data.accountId}`,
             state: supported ? 'unbound' : 'unavailable',
           };
-          publish(binding, { type: 'available', binding: binding.state });
+          publish(binding, { type: 'available', binding: binding.state, diagnostics: true,
+            ...(pluginVersion === undefined ? {} : { pluginVersion }) });
           if (supported && savedBookmark(binding) !== null) void connect(binding);
           return;
         }
@@ -287,8 +327,15 @@ window.__ModuleLoader__.load({
         } else if (data.type === 'context-result' && binding.pageId && data.pageId === binding.pageId) {
           binding.contextReads.get(data.requestId)?.(data.result);
         } else if (data.type === 'collaboration-request' && binding.pageId && data.pageId === binding.pageId &&
-                   typeof data.requestId === 'string' && uuidPattern.test(data.requestId)) {
+                   isUuid(data.requestId)) {
           void collaborate(binding, data.requestId, data.job);
+        } else if (data.type === 'diagnostics-request' && binding.pageId && data.pageId === binding.pageId &&
+                   isUuid(data.requestId) && isUuid(data.conversationId)) {
+          const diagnostics = {
+            state: binding.state, ready: binding.state === 'connected' && Boolean(binding.collaborate),
+            entries: binding.diagnostics.filter(entry => entry.conversationId === data.conversationId).map(entry => entry.row),
+          };
+          publish(binding, { type: 'diagnostics-result', requestId: data.requestId, diagnostics });
         } else if (data.type === 'prompt' && typeof data.client_id === 'string'
                    && uuidPattern.test(data.client_id) && typeof data.text === 'string'
                    && data.text.trim() && data.text.length <= textPartSize) {
@@ -335,7 +382,7 @@ window.__ModuleLoader__.load({
       }
       const send = nativeFetch ?? window.fetch.bind(window);
 
-      return async (payload, requestSignal) => {
+      return async (payload, requestSignal, includeStatus = false) => {
         requestSignal.throwIfAborted();
         const response = await send(endpoint.href, {
           method: 'POST',
@@ -345,9 +392,28 @@ window.__ModuleLoader__.load({
           body: JSON.stringify(payload),
           signal: requestSignal,
         });
-        if (!response.ok) throw new Error(`Club context request failed (${response.status}).`);
-        return response.json();
+        if (!response.ok && !includeStatus) throw new Error(`Club context request failed (${response.status}).`);
+        return includeStatus ? { status: response.status, body: await response.json() } : response.json();
       };
+    }
+
+    async function collaborateFromClub(post, signal, token, job, requestId, record) {
+      const started = performance.now();
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(34_000)]);
+      const finish = outcome => record?.({ stage: 'adapter', outcome, durationMs: Math.round(performance.now() - started) });
+      try {
+        const { status, body } = await post({ operation: 'collaborate', token, job, requestId }, deadline, true);
+        if (Array.isArray(body?.diagnostics)) {
+          for (const row of body.diagnostics.slice(0, 2)) record?.(row);
+        } else {
+          finish(status === 429 ? 'busy' : status >= 400 ? 'unavailable' : 'success');
+        }
+        if (status >= 400) return { unavailable: true };
+        return Array.isArray(body?.diagnostics) ? body.result : body;
+      } catch (error) {
+        finish(deadline.reason?.name === 'TimeoutError' ? 'timeout' : deadline.aborted ? 'cancelled' : 'unavailable');
+        throw error;
+      }
     }
 
     async function getClubWorkspaceId(window, signal) {
@@ -371,8 +437,8 @@ window.__ModuleLoader__.load({
           }
           token = binding.token;
           if (binding.collaboration === 'nexus-network-v2') {
-            onCollaboration?.((job) => post({ operation: 'collaborate', token, job },
-              AbortSignal.any([connectionSignal, AbortSignal.timeout(34_000)])), binding.collaboration);
+            onCollaboration?.((job, requestId, record) =>
+              collaborateFromClub(post, connectionSignal, token, job, requestId, record), binding.collaboration);
           }
 
           while (!connectionSignal.aborted) {
@@ -443,11 +509,11 @@ window.__ModuleLoader__.load({
             Object.assign(frame.style, panelSize, { display: 'block', border: '0' });
             frame.referrerPolicy = 'no-referrer';
             frame.setAttribute('sandbox',
-              'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox');
+              'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads');
             frame.setAttribute('allow', 'clipboard-write');
             unbind = mountPersonalAgent({
               frame, session, allowedOrigins, contextClient: startClubContextClient,
-              getWorkspaceId: getClubWorkspaceId,
+              getWorkspaceId: getClubWorkspaceId, pluginVersion,
             });
             frame.src = accountUrl;
             slot.append(frame);

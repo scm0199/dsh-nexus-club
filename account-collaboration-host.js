@@ -43,46 +43,61 @@ function normalizeJob(job) {
 }
 
 export function createClubCollaborator(ctx) {
-  return async function collaborate({ job, sessionId, signal }) {
-    const input = normalizeJob(job);
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
-    deadline.throwIfAborted();
-    const selection = ctx.agents.get(sessionId)?.model.current() ?? ctx.agentDefaultModel.currentSelection();
-    const call = await ctx.llm.prepareCall({ ...selection, maxTokens: 400 }, deadline, (controls, model) => {
-      const canDisableReasoning = model.reasoning?.efforts.some(effort => effort.id === 'off');
-      return canDisableReasoning ? { ...controls, reasoningEffort: 'off' } : controls;
-    });
-    const options = {
-      ...call.config,
-      system: job.instruction,
-      messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(input) }] }],
-      tools: [],
-      signal: deadline,
-    };
-    let output = '';
-    let stop;
-    for await (const chunk of call.stream(options)) {
-      deadline.throwIfAborted();
-      if (chunk.type === 'text-delta') output += chunk.text;
-      if (chunk.type === 'finish') stop = chunk.reason.kind;
-      if (output.length > maxOutputLength) throw new Error('Club collaboration response is too long.');
-    }
-    deadline.throwIfAborted();
-    if (stop !== 'stop') throw new Error('Club collaboration model call did not finish.');
-    let response;
+  return async function collaborate({ job, sessionId, signal, onDiagnostic }) {
+    const started = performance.now();
+    let outcome = 'invalid-request';
+    let deadline;
     try {
-      const text = output.trim();
-      const fencedJson = /^```(?:json)?\s*\r?\n([\s\S]+)\r?\n```$/i.exec(text);
-      response = JSON.parse(fencedJson?.[1] ?? text);
-    } catch {
-      throw new Error('Invalid Club collaboration response.');
+      const input = normalizeJob(job);
+      deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+      deadline.throwIfAborted();
+      outcome = 'provider-error';
+      const selection = ctx.agents.get(sessionId)?.model.current() ?? ctx.agentDefaultModel.currentSelection();
+      const call = await ctx.llm.prepareCall({ ...selection, maxTokens: 400 }, deadline, (controls, model) => {
+        const canDisableReasoning = model.reasoning?.efforts.some(effort => effort.id === 'off');
+        return canDisableReasoning ? { ...controls, reasoningEffort: 'off' } : controls;
+      });
+      const options = {
+        ...call.config,
+        system: job.instruction,
+        messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(input) }] }],
+        tools: [],
+        signal: deadline,
+      };
+      let output = '';
+      let stop;
+      for await (const chunk of call.stream(options)) {
+        deadline.throwIfAborted();
+        if (chunk.type === 'text-delta') output += chunk.text;
+        if (chunk.type === 'finish') stop = chunk.reason.kind;
+        if (output.length > maxOutputLength) {
+          outcome = 'unparseable';
+          throw new Error('Club collaboration response is too long.');
+        }
+      }
+      deadline.throwIfAborted();
+      outcome = stop === 'error' ? 'provider-error' : 'incomplete';
+      if (stop !== 'stop') throw new Error('Club collaboration model call did not finish.');
+      outcome = 'unparseable';
+      let response;
+      try {
+        const text = output.trim();
+        const fencedJson = /^```(?:json)?\s*\r?\n([\s\S]+)\r?\n```$/i.exec(text);
+        response = JSON.parse(fencedJson?.[1] ?? text);
+      } catch {
+        throw new Error('Invalid Club collaboration response.');
+      }
+      const keys = Object.hasOwn(response ?? {}, 'confirmation') ? ['text', 'confirmation'] : ['text'];
+      if (!hasKeys(response, keys) || (response.text !== null && !isText(response.text, maxAnswerLength)) ||
+          (response.confirmation != null && (response.text !== null ||
+            !['commitment', 'answer'].includes(response.confirmation)))) {
+        throw new Error('Invalid Club collaboration response.');
+      }
+      outcome = response.confirmation ? 'needs-confirmation' : response.text === null ? 'declined' : 'success';
+      return { text: response.text?.trim() ?? null, confirmation: response.confirmation ?? null };
+    } finally {
+      if (deadline?.aborted) outcome = deadline.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled';
+      onDiagnostic?.({ stage: 'model', outcome, durationMs: Math.round(performance.now() - started) });
     }
-    const keys = Object.hasOwn(response ?? {}, 'confirmation') ? ['text', 'confirmation'] : ['text'];
-    if (!hasKeys(response, keys) || (response.text !== null && !isText(response.text, maxAnswerLength)) ||
-        (response.confirmation != null && (response.text !== null ||
-          !['commitment', 'answer'].includes(response.confirmation)))) {
-      throw new Error('Invalid Club collaboration response.');
-    }
-    return { text: response.text?.trim() ?? null, confirmation: response.confirmation ?? null };
   };
 }

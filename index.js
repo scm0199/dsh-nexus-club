@@ -113,19 +113,28 @@ export function apply(ctx) {
 
   const isLive = binding => binding !== undefined && binding.expiresAt > Date.now();
 
-  async function collaborateForBinding(binding, job, requestSignal) {
+  async function collaborateForBinding(binding, job, requestSignal, requestId) {
+    const started = performance.now();
+    const diagnostics = [];
+    function respond(result, status, outcome) {
+      if (requestId === undefined) return reply(result, status);
+      diagnostics.push({ stage: 'adapter', outcome, durationMs: Math.round(performance.now() - started) });
+      return reply({ result, diagnostics }, status);
+    }
     const now = Date.now();
     binding.collaborationStarts = binding.collaborationStarts.filter(start => now - start < collaborationWindowMs);
     if (binding.collaborationPending || binding.collaborationStarts.length >= maxCollaborationsPerWindow) {
-      return reply(error('club-busy'), 429);
+      return respond(error('club-busy'), 429, 'busy');
     }
     binding.collaborationPending = true;
     binding.collaborationStarts.push(now);
     const signal = AbortSignal.any([binding.controller.signal, requestSignal]);
     try {
-      return reply(await collaborate({ job, sessionId: binding.sessionId, signal }));
+      const result = await collaborate({ job, sessionId: binding.sessionId, signal,
+        onDiagnostic: row => diagnostics.push(row) });
+      return respond(result, 200, 'success');
     } catch {
-      return reply(error('collaboration-unavailable'), 503);
+      return respond(error('collaboration-unavailable'), 503, 'unavailable');
     } finally {
       binding.collaborationPending = false;
     }
@@ -181,7 +190,12 @@ export function apply(ctx) {
       remove(binding);
       return reply({ ok: true });
     }
-    if (packet.operation === 'collaborate') return collaborateForBinding(binding, packet.job, request.signal);
+    if (packet.operation === 'collaborate') {
+      if (packet.requestId !== undefined && !matches(uuidPattern, packet.requestId)) {
+        return reply(error('invalid-request'), 400);
+      }
+      return collaborateForBinding(binding, packet.job, request.signal, packet.requestId);
+    }
     if (packet.operation === 'take') {
       refresh(binding);
       const pending = [...binding.pending.values()].find(item => !item.taken);
