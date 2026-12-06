@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useLayoutEffect, useRef } = require('react');
     const panelId = 'dsh-nexus-club';
     const panelLabel = 'nexusclub';
-    const pluginVersion = "0.12.0";
+    const pluginVersion = "0.12.1";
     const defaultOrigin = 'https://47.82.182.133';
     const allowedOrigins = [defaultOrigin, 'https://47.82.182.133:8443'];
     const accountUrl = defaultOrigin + '/account?host=dsh';
@@ -20,6 +20,10 @@ window.__ModuleLoader__.load({
     const historyPageSize = 100;
     const historyPageLimit = 10;
     const diagnosticLimit = 96;
+    const maxDiagnosticFileBytes = 16 * 1024 * 1024;
+    const diagnosticFileName = new RegExp(
+      `^nexus-club-log-(${uuid}|personal-(?:alice|bob))-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z\\.json$`,
+    );
     const diagnosticStages = new Set(['host', 'adapter', 'model']);
     const diagnosticOutcomes = new Set([
       'started', 'unready', 'unavailable', 'busy', 'invalid-request', 'success',
@@ -133,6 +137,9 @@ window.__ModuleLoader__.load({
       frame, session, allowedOrigins, storage, contextClient, getWorkspaceId, pluginVersion,
     }) {
       const window = frame.ownerDocument.defaultView;
+      const fileActions = window.parent === window && window.location?.protocol === 'dsh-app:' &&
+        window.location.host === 'app' ? window.dshDesktop?.fileActions : undefined;
+      const canSaveDiagnostics = typeof fileActions?.save === 'function';
       const origins = new Set(allowedOrigins ?? []);
       for (const origin of origins) {
         const url = new URL(origin);
@@ -289,6 +296,40 @@ window.__ModuleLoader__.load({
         }
       }
 
+      async function saveDiagnostics(bound, { requestId, name, text }) {
+        const respond = status => publish(bound, { type: 'save-diagnostics-result', requestId, status });
+        if (!canSaveDiagnostics) return respond('unavailable');
+        if (bound.diagnosticsSave) {
+          if (bound.diagnosticsSave !== requestId) respond('failed');
+          return;
+        }
+        if (window.navigator?.userActivation?.isActive === false) return respond('activation-required');
+        const basename = typeof name === 'string' ? diagnosticFileName.exec(name) : null;
+        if (!basename || typeof text !== 'string' || !text || text.length > maxDiagnosticFileBytes) {
+          return respond('failed');
+        }
+
+        bound.diagnosticsSave = requestId;
+        let url;
+        let status = 'failed';
+        try {
+          const blob = new window.Blob([text], { type: 'application/json' });
+          if (blob.size > maxDiagnosticFileBytes) return respond(status);
+          const report = JSON.parse(text);
+          if (report?.format !== 'nexus-club-diagnostics' || report.version !== 1 ||
+              report.conversationId !== basename[1]) return respond(status);
+          url = window.URL.createObjectURL(blob);
+          const result = await fileActions.save({ url, name, mediaType: 'application/json', mode: 'saveAs' });
+          if (result?.status === 'saved' || result?.status === 'cancelled') status = result.status;
+        } catch {
+          // The hosted panel only receives an outcome, with no local path or native error details.
+        } finally {
+          if (url) window.URL.revokeObjectURL(url);
+          bound.diagnosticsSave = undefined;
+        }
+        respond(status);
+      }
+
       function receive({ source, origin, data }) {
         if (source !== frame.contentWindow || !origins.has(origin) || data?.channel !== personalAgentChannel
             || typeof data.accountId !== 'string' || !accountPattern.test(data.accountId)) return;
@@ -309,6 +350,7 @@ window.__ModuleLoader__.load({
             state: supported ? 'unbound' : 'unavailable',
           };
           publish(binding, { type: 'available', binding: binding.state, diagnostics: true,
+            ...(canSaveDiagnostics ? { saveDiagnostics: true } : {}),
             ...(pluginVersion === undefined ? {} : { pluginVersion }) });
           if (supported && savedBookmark(binding) !== null) void connect(binding);
           return;
@@ -336,6 +378,9 @@ window.__ModuleLoader__.load({
             entries: binding.diagnostics.filter(entry => entry.conversationId === data.conversationId).map(entry => entry.row),
           };
           publish(binding, { type: 'diagnostics-result', requestId: data.requestId, diagnostics });
+        } else if (data.type === 'save-diagnostics' && binding.pageId && data.pageId === binding.pageId &&
+                   isUuid(data.requestId)) {
+          void saveDiagnostics(binding, data);
         } else if (data.type === 'prompt' && typeof data.client_id === 'string'
                    && uuidPattern.test(data.client_id) && typeof data.text === 'string'
                    && data.text.trim() && data.text.length <= textPartSize) {

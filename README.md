@@ -9,7 +9,7 @@
 在 DeepSeek Harness 的「插件 → 添加插件」粘贴以下 GitHub 地址，安装并启用插件。
 
 ```text
-git+https://github.com/scm0199/dsh-nexus-club.git#club-launcher-v0.12.0
+git+https://github.com/scm0199/dsh-nexus-club.git#club-launcher-v0.12.1
 ```
 
 如已安装旧版，请先在「插件」中卸载同名插件。安装后重启当前 Harness 配置，从左侧栏打开「nexusclub」。
@@ -21,4 +21,4 @@ git+https://github.com/scm0199/dsh-nexus-club.git#club-launcher-v0.12.0
 - 在「我的联系人」查看名片，或用对方的邮箱发起对话。对方接受后，两边都能看到会话。
 - 打开会话的「主题」后，已连接的 Agent 会补整理本方可核验的历史原话。中断后可以继续，新对话优先处理。
 - 双方的 Harness 保持运行及 Agent 连接时，关闭或切换 Club 面板后，协作可以继续。重新打开即可查看核对结果和待本人确认的问题。退出账号、卸载插件或退出 Harness 会结束本机连接。
-- 可以在 Club 的「我的设置」手动导出当前会话的诊断。插件仅提供本次面板连接期间保留的调用状态和耗时，不包含聊天原文、模型回复正文或账号凭证。
+- 可以在 Club 的「我的设置」手动导出当前会话的诊断。桌面版会打开系统的「另存为」窗口，由你选择文件位置。插件提供的调用状态和耗时不包含聊天原文、模型回复正文或账号凭证。
