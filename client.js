@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useLayoutEffect, useRef } = require('react');
     const panelId = 'dsh-nexus-club';
     const panelLabel = 'nexusclub';
-    const pluginVersion = "0.12.1";
+    const pluginVersion = "0.12.2";
     const defaultOrigin = 'https://47.82.182.133';
     const allowedOrigins = [defaultOrigin, 'https://47.82.182.133:8443'];
     const accountUrl = defaultOrigin + '/account?host=dsh';
@@ -29,6 +29,9 @@ window.__ModuleLoader__.load({
       'started', 'unready', 'unavailable', 'busy', 'invalid-request', 'success',
       'needs-confirmation', 'declined', 'timeout', 'cancelled', 'provider-error', 'incomplete', 'unparseable',
     ]);
+    const diagnosticIdentifier = /^(?=.{1,96}$)[a-z0-9][a-z0-9._-]*(?:[/:][a-z0-9][a-z0-9._-]*)*$/i;
+    const diagnosticCredentialPrefix = /(?:^|[/:])(?:sk[-_]|rk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA|eyJ)/i;
+    const diagnosticFinishReasons = new Set(['stop', 'tool-calls', 'max-tokens', 'aborted', 'error', 'missing', 'other']);
 
     function isUuid(value) {
       return typeof value === 'string' && uuidPattern.test(value);
@@ -266,6 +269,18 @@ window.__ModuleLoader__.load({
           ...(isUuid(job.sourceId) ? { sourceId: job.sourceId } : {}),
           ...(Number.isSafeInteger(durationMs) && durationMs >= 0 ? { durationMs } : {}),
         };
+        if (stage === 'model') {
+          for (const key of ['modelProvider', 'modelId']) {
+            const value = diagnostic[key];
+            if (typeof value === 'string' && diagnosticIdentifier.test(value) && !diagnosticCredentialPrefix.test(value)) {
+              row[key] = value;
+            }
+          }
+          if (diagnostic.modelSelectionSource === 'session' || diagnostic.modelSelectionSource === 'default') {
+            row.modelSelectionSource = diagnostic.modelSelectionSource;
+          }
+          if (diagnosticFinishReasons.has(diagnostic.finishReason)) row.finishReason = diagnostic.finishReason;
+        }
         bound.diagnostics.push({ conversationId: job.conversationId, row });
         if (bound.diagnostics.length > diagnosticLimit) bound.diagnostics.shift();
       }

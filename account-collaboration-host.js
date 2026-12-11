@@ -4,6 +4,14 @@ const maxSourceLength = 4000;
 const maxAnswerLength = 500;
 const maxOutputLength = 4096;
 const maxInstructionLength = 8000;
+const diagnosticIdentifier = /^(?=.{1,96}$)[a-z0-9][a-z0-9._-]*(?:[/:][a-z0-9][a-z0-9._-]*)*$/i;
+const credentialPrefix = /(?:^|[/:])(?:sk[-_]|rk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA|eyJ)/i;
+const finishReasons = new Set(['stop', 'tool-calls', 'max-tokens', 'aborted', 'error']);
+
+function modelDiagnosticId(value) {
+  return typeof value === 'string' && diagnosticIdentifier.test(value) && !credentialPrefix.test(value)
+    ? value : undefined;
+}
 
 function isId(value) {
   return typeof value === 'string' && uuid.test(value);
@@ -47,16 +55,25 @@ export function createClubCollaborator(ctx) {
     const started = performance.now();
     let outcome = 'invalid-request';
     let deadline;
+    let modelSelectionSource;
+    let modelProvider;
+    let modelId;
+    let finishReason;
     try {
       const input = normalizeJob(job);
       deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
       deadline.throwIfAborted();
       outcome = 'provider-error';
-      const selection = ctx.agents.get(sessionId)?.model.current() ?? ctx.agentDefaultModel.currentSelection();
+      const sessionSelection = ctx.agents.get(sessionId)?.model.current();
+      modelSelectionSource = sessionSelection == null ? 'default' : 'session';
+      const selection = sessionSelection ?? ctx.agentDefaultModel.currentSelection();
       const call = await ctx.llm.prepareCall({ ...selection, maxTokens: 400 }, deadline, (controls, model) => {
         const canDisableReasoning = model.reasoning?.efforts.some(effort => effort.id === 'off');
         return canDisableReasoning ? { ...controls, reasoningEffort: 'off' } : controls;
       });
+      // The resolved config is bound to the same adapter registration as stream().
+      modelProvider = modelDiagnosticId(call.config.provider);
+      modelId = modelDiagnosticId(call.config.model);
       const options = {
         ...call.config,
         system: job.instruction,
@@ -65,19 +82,23 @@ export function createClubCollaborator(ctx) {
         signal: deadline,
       };
       let output = '';
-      let stop;
-      for await (const chunk of call.stream(options)) {
+      const stream = call.stream(options);
+      finishReason = 'missing';
+      for await (const chunk of stream) {
         deadline.throwIfAborted();
         if (chunk.type === 'text-delta') output += chunk.text;
-        if (chunk.type === 'finish') stop = chunk.reason.kind;
+        if (chunk.type === 'finish') {
+          const kind = chunk.reason?.kind;
+          finishReason = finishReasons.has(kind) ? kind : 'other';
+        }
         if (output.length > maxOutputLength) {
           outcome = 'unparseable';
           throw new Error('Club collaboration response is too long.');
         }
       }
       deadline.throwIfAborted();
-      outcome = stop === 'error' ? 'provider-error' : 'incomplete';
-      if (stop !== 'stop') throw new Error('Club collaboration model call did not finish.');
+      outcome = finishReason === 'error' ? 'provider-error' : 'incomplete';
+      if (finishReason !== 'stop') throw new Error('Club collaboration model call did not finish.');
       outcome = 'unparseable';
       let response;
       try {
@@ -97,7 +118,13 @@ export function createClubCollaborator(ctx) {
       return { text: response.text?.trim() ?? null, confirmation: response.confirmation ?? null };
     } finally {
       if (deadline?.aborted) outcome = deadline.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled';
-      onDiagnostic?.({ stage: 'model', outcome, durationMs: Math.round(performance.now() - started) });
+      onDiagnostic?.({
+        stage: 'model', outcome, durationMs: Math.round(performance.now() - started),
+        ...(modelSelectionSource ? { modelSelectionSource } : {}),
+        ...(finishReason ? { finishReason } : {}),
+        ...(modelProvider ? { modelProvider } : {}),
+        ...(modelId ? { modelId } : {}),
+      });
     }
   };
 }

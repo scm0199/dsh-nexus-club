@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-nexus-club",
-  "version": "0.12.1",
+  "version": "0.12.2",
   "private": true,
   "description": "Connect Harness to Club and execute Nexus Network conversation tasks",
   "type": "module",
