@@ -9,7 +9,7 @@
 在 DeepSeek Harness 的「插件 → 添加插件」粘贴以下 GitHub 地址，安装并启用插件。
 
 ```text
-git+https://github.com/scm0199/dsh-nexus-club.git#club-launcher-v0.12.2
+git+https://github.com/scm0199/dsh-nexus-club.git#club-launcher-v0.12.3
 ```
 
 如已安装旧版，请先在「插件」中卸载同名插件。安装后重启当前 Harness 配置，从左侧栏打开「nexusclub」。
