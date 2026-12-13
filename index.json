@@ -1,0 +1,44 @@
+{
+  "format": 1,
+  "title": "Nexus Club",
+  "plugins": [
+    {
+      "name": "@local/dsh-nexus-club",
+      "title": "Nexus Club",
+      "description": {
+        "en": "Connect DeepSeek Harness to Nexus Club.",
+        "zh": "在 DeepSeek Harness 中打开 Nexus Club。"
+      },
+      "homepage": "https://nexusclub.top/",
+      "repository": {
+        "url": "https://github.com/scm0199/dsh-nexus-club"
+      },
+      "versions": [
+        {
+          "version": "0.12.4",
+          "publishTimestamp": 1797147223,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/scm0199/dsh-nexus-club",
+            "commit": "83bac9167fa97f9dd639f10f38206c2b0a6811d7"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5 || 0.3.0-rc.1"
+          }
+        },
+        {
+          "version": "0.12.3",
+          "publishTimestamp": 1797086956,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/scm0199/dsh-nexus-club",
+            "commit": "1b4fcb92734426b90926aa88877c86622ffc3298"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
+    }
+  ]
+}
