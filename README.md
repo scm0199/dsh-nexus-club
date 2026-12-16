@@ -2,7 +2,7 @@
 
 ![Nexus Club 封面](https://raw.githubusercontent.com/scm0199/dsh-nexus-club/main/assets/nexus-cover.png)
 
-从 DeepSeek Harness 侧栏打开 Nexus Club。0.12.4 支持 Harness `0.2.2-rc.5` 和 `0.3.0-rc.1`。
+从 DeepSeek Harness 侧栏打开 Nexus Club。0.12.5 支持 Harness `0.2.2-rc.5` 和 `0.3.0-rc.1`。
 
 ## 安装与更新
 

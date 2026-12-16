@@ -27,6 +27,24 @@ function hasKeys(value, keys) {
     && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 
+// Return only a fixed code. Model-supplied keys and values are private.
+function responseSchemaIssue(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return 'not-object';
+  if (!Object.hasOwn(value, 'text')) return 'missing-text';
+  if (Object.keys(value).some(key => key !== 'text' && key !== 'confirmation')) return 'extra-field';
+  if (value.text !== null) {
+    if (typeof value.text !== 'string') return 'text-type';
+    if (value.text.length > maxAnswerLength) return 'text-too-long';
+    if (!value.text.trim()) return 'text-empty';
+  }
+  // Older clients may omit confirmation or return the legacy commitment kind.
+  if (value.confirmation != null) {
+    if (typeof value.confirmation !== 'string') return 'confirmation-type';
+    if (!['commitment', 'answer'].includes(value.confirmation)) return 'confirmation-value';
+    if (value.text !== null) return 'text-confirmation-conflict';
+  }
+}
+
 function normalizeJob(job) {
   const keys = ['instruction', 'conversationId', 'sourceId', 'messages'];
   if (job?.question !== undefined) keys.push('question');
@@ -61,6 +79,7 @@ export function createClubCollaborator(ctx) {
     let modelId;
     let finishReason;
     let responseIssue;
+    let schemaIssue;
     try {
       const input = normalizeJob(job);
       deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
@@ -130,10 +149,8 @@ export function createClubCollaborator(ctx) {
         responseIssue = 'invalid-json';
         throw new Error('Invalid Club collaboration response.');
       }
-      const keys = Object.hasOwn(response ?? {}, 'confirmation') ? ['text', 'confirmation'] : ['text'];
-      if (!hasKeys(response, keys) || (response.text !== null && !isText(response.text, maxAnswerLength)) ||
-          (response.confirmation != null && (response.text !== null ||
-            !['commitment', 'answer'].includes(response.confirmation)))) {
+      schemaIssue = responseSchemaIssue(response);
+      if (schemaIssue) {
         responseIssue = 'schema-mismatch';
         throw new Error('Invalid Club collaboration response.');
       }
@@ -148,6 +165,7 @@ export function createClubCollaborator(ctx) {
         ...(modelProvider ? { modelProvider } : {}),
         ...(modelId ? { modelId } : {}),
         ...(outcome === 'unparseable' && responseIssue ? { responseIssue } : {}),
+        ...(outcome === 'unparseable' && schemaIssue ? { schemaIssue } : {}),
       });
     }
   };

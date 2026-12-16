@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useLayoutEffect, useRef } = require('react');
     const panelId = 'dsh-nexus-club';
     const panelLabel = 'nexusclub';
-    const pluginVersion = "0.12.4";
+    const pluginVersion = "0.12.5";
     const defaultOrigin = 'https://47.82.182.133';
     const allowedOrigins = [defaultOrigin, 'https://47.82.182.133:8443'];
     const accountUrl = defaultOrigin + '/account?host=dsh';
@@ -33,6 +33,10 @@ window.__ModuleLoader__.load({
     const diagnosticCredentialPrefix = /(?:^|[/:])(?:sk[-_]|rk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA|eyJ)/i;
     const diagnosticFinishReasons = new Set(['stop', 'tool-calls', 'max-tokens', 'aborted', 'error', 'missing', 'other']);
     const diagnosticResponseIssues = new Set(['empty-output', 'invalid-json', 'schema-mismatch', 'output-too-long']);
+    const diagnosticSchemaIssues = new Set([
+      'not-object', 'missing-text', 'extra-field', 'text-type', 'text-empty', 'text-too-long',
+      'confirmation-type', 'confirmation-value', 'text-confirmation-conflict',
+    ]);
 
     function isUuid(value) {
       return typeof value === 'string' && uuidPattern.test(value);
@@ -283,6 +287,9 @@ window.__ModuleLoader__.load({
           if (diagnosticFinishReasons.has(diagnostic.finishReason)) row.finishReason = diagnostic.finishReason;
           if (outcome === 'unparseable' && diagnosticResponseIssues.has(diagnostic.responseIssue)) {
             row.responseIssue = diagnostic.responseIssue;
+            if (row.responseIssue === 'schema-mismatch' && diagnosticSchemaIssues.has(diagnostic.schemaIssue)) {
+              row.schemaIssue = diagnostic.schemaIssue;
+            }
           }
         }
         bound.diagnostics.push({ conversationId: job.conversationId, row });
