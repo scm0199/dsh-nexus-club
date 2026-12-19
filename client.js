@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useLayoutEffect, useRef } = require('react');
     const panelId = 'dsh-nexus-club';
     const panelLabel = 'nexusclub';
-    const pluginVersion = "0.12.5";
+    const pluginVersion = "0.13.0";
     const defaultOrigin = 'https://47.82.182.133';
     const allowedOrigins = [defaultOrigin, 'https://47.82.182.133:8443'];
     const accountUrl = defaultOrigin + '/account?host=dsh';
@@ -57,11 +57,18 @@ window.__ModuleLoader__.load({
         .map(part => part.text).join('\n');
     }
 
-    function projectTimeline(publish) {
+    function projectTimeline(publish, network = false) {
       let pendingReply;
+      let privateReply = !network;
       return (event, live = false) => {
         const { type, data, seq, time, surfaceOp } = event;
-        if (type === 'assistant/message') {
+        if (type === 'turn/start') {
+          pendingReply = undefined;
+          privateReply = !network;
+        }
+        if (type === 'user/message' && data.source?.kind === 'user') privateReply = true;
+        if (type === 'user/message' && data.source?.kind === 'nexus-network') privateReply = false;
+        if (type === 'assistant/message' && privateReply) {
           const text = textOf(data.message?.content);
           pendingReply = !data.interrupted && text.trim() ? { turn: data.turn, text } : undefined;
           return;
@@ -79,7 +86,7 @@ window.__ModuleLoader__.load({
             text = pendingReply.text;
           }
           pendingReply = undefined;
-          if (live && ['error', 'blocked', 'aborted'].includes(data.reason?.kind)) {
+          if (privateReply && live && ['error', 'blocked', 'aborted'].includes(data.reason?.kind)) {
             publish({ type: 'host-turn-incomplete', reason: data.reason.kind });
           }
         }
@@ -142,7 +149,7 @@ window.__ModuleLoader__.load({
     }
 
     function mountPersonalAgent({
-      frame, session, allowedOrigins, storage, contextClient, getWorkspaceId, pluginVersion,
+      frame, session, allowedOrigins, storage, contextClient, getWorkspaceId, pluginVersion, networkClient,
     }) {
       const window = frame.ownerDocument.defaultView;
       const fileActions = window.parent === window && window.location?.protocol === 'dsh-app:' &&
@@ -208,7 +215,7 @@ window.__ModuleLoader__.load({
           bound.signal.throwIfAborted();
           const address = { kind: 'session', sessionId: bound.sessionId };
           operation = 'follow Session';
-          const consume = projectTimeline(payload => publish(bound, payload));
+          const consume = projectTimeline(payload => publish(bound, payload), Boolean(networkClient));
           for await (const packet of session.follow({ address, maxMessages: historyPageSize }, bound.signal)) {
             if (packet.type === 'snapshot') {
               operation = 'restore Session';
@@ -217,6 +224,10 @@ window.__ModuleLoader__.load({
               bound.signal.throwIfAborted();
               bound.state = 'connected';
               publish(bound, { type: 'host-ready' });
+              if (networkClient && bound.pageId && !bound.networkPending && !bound.networkReady) {
+                bound.networkPending = true;
+                publish(bound, { type: 'network-bind', sessionId: bound.sessionId });
+              }
               if (contextClient && bound.pageId && !contextController) {
                 contextController = new AbortController();
                 const signal = AbortSignal.any([bound.signal, contextController.signal]);
@@ -376,6 +387,7 @@ window.__ModuleLoader__.load({
             state: supported ? 'unbound' : 'unavailable',
           };
           publish(binding, { type: 'available', binding: binding.state, diagnostics: true,
+            ...(networkClient ? { network: true } : {}),
             ...(canSaveDiagnostics ? { saveDiagnostics: true } : {}),
             ...(pluginVersion === undefined ? {} : { pluginVersion }) });
           if (supported && savedBookmark(binding) !== null) void connect(binding);
@@ -385,6 +397,35 @@ window.__ModuleLoader__.load({
         if (!binding || binding.origin !== origin || binding.source !== source
             || binding.accountId !== data.accountId || binding.channelId !== data.channelId) return;
 
+        if (networkClient && binding.pageId && data.pageId === binding.pageId && binding.sessionId) {
+          const bound = binding;
+          if (data.type === 'network-grant' && bound.networkPending) {
+            bound.networkPending = false;
+            if (data.grant?.owner !== bound.accountId) {
+              publish(bound, { type: 'network-error', code: 'unavailable' });
+              return;
+            }
+            void networkClient(window, bound, 'network-grant', { grant: data.grant }).then(({ version }) => {
+              bound.networkReady = true;
+              publish(bound, { type: 'network-ready', version });
+            }).catch(() => publish(bound, { type: 'network-error', code: 'unavailable' }));
+            return;
+          }
+          if (data.type === 'network-unbind') {
+            bound.networkReady = false;
+            bound.networkPending = false;
+            void networkClient(window, bound, 'network-unbind').catch(() => {});
+            return;
+          }
+          if (data.type === 'diagnostics-request' && isUuid(data.requestId) && isUuid(data.conversationId)) {
+            const respond = ({ entries = [], ready = false }) => publish(bound, {
+              type: 'diagnostics-result', requestId: data.requestId, diagnostics: { state: bound.state, ready, entries },
+            });
+            void networkClient(window, bound, 'network-diagnostics', { conversationId: data.conversationId })
+              .then(respond, () => respond({}));
+            return;
+          }
+        }
         if (data.type === 'detach' && binding.pageId && data.pageId === binding.pageId) {
           const detached = binding;
           publish(detached, { type: 'detached' });
@@ -422,24 +463,6 @@ window.__ModuleLoader__.load({
       };
     }
 
-    const clubContextPollMs = 700;
-    const clubContextRetryMs = 2500;
-
-    function waitForClubContextPoll(signal, delay = clubContextPollMs) {
-      return new Promise((resolve, reject) => {
-        signal.throwIfAborted();
-        const cancel = () => {
-          clearTimeout(timer);
-          reject(signal.reason);
-        };
-        const timer = setTimeout(() => {
-          signal.removeEventListener('abort', cancel);
-          resolve();
-        }, delay);
-        signal.addEventListener('abort', cancel, { once: true });
-      });
-    }
-
     function clubHostPost(window) {
       const endpoint = new URL('api/nexus-club-context', window.document.baseURI);
       const transport = window.__DSH_TRANSPORT__;
@@ -468,25 +491,6 @@ window.__ModuleLoader__.load({
       };
     }
 
-    async function collaborateFromClub(post, signal, token, job, requestId, record) {
-      const started = performance.now();
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(34_000)]);
-      const finish = outcome => record?.({ stage: 'adapter', outcome, durationMs: Math.round(performance.now() - started) });
-      try {
-        const { status, body } = await post({ operation: 'collaborate', token, job, requestId }, deadline, true);
-        if (Array.isArray(body?.diagnostics)) {
-          for (const row of body.diagnostics.slice(0, 2)) record?.(row);
-        } else {
-          finish(status === 429 ? 'busy' : status >= 400 ? 'unavailable' : 'success');
-        }
-        if (status >= 400) return { unavailable: true };
-        return Array.isArray(body?.diagnostics) ? body.result : body;
-      } catch (error) {
-        finish(deadline.reason?.name === 'TimeoutError' ? 'timeout' : deadline.aborted ? 'cancelled' : 'unavailable');
-        throw error;
-      }
-    }
-
     async function getClubWorkspaceId(window, signal) {
       const { workspaceId } = await clubHostPost(window)({ operation: 'workspace' }, signal);
       if (typeof workspaceId !== 'string' || !workspaceId || workspaceId.length > 128) {
@@ -495,53 +499,11 @@ window.__ModuleLoader__.load({
       return workspaceId;
     }
 
-    async function startClubContextClient({ window, accountId, sessionId, signal, read, onCollaboration }) {
-      const post = clubHostPost(window);
-      while (!signal.aborted) {
-        const connection = new AbortController();
-        const connectionSignal = AbortSignal.any([signal, connection.signal]);
-        let token;
-        try {
-          const binding = await post({ operation: 'bind', accountId, sessionId }, connectionSignal);
-          if (typeof binding?.token !== 'string' || !binding.token) {
-            throw new Error('Harness did not bind the Club context reader.');
-          }
-          token = binding.token;
-          if (binding.collaboration === 'nexus-network-v2') {
-            onCollaboration?.((job, requestId, record) =>
-              collaborateFromClub(post, connectionSignal, token, job, requestId, record), binding.collaboration);
-          }
-
-          while (!connectionSignal.aborted) {
-            const pending = await post({ operation: 'take', token }, connectionSignal);
-            if (pending?.request === null) {
-              await waitForClubContextPoll(connectionSignal);
-              continue;
-            }
-            const request = pending?.request;
-            if (typeof request?.requestId !== 'string' || !request.requestId) {
-              throw new Error('Harness returned an invalid Club context request.');
-            }
-            const result = await read(request, connectionSignal).catch(() => ({
-              kind: 'error', error: 'history-unavailable',
-            }));
-            await post({ operation: 'complete', token, requestId: request.requestId, result }, connectionSignal);
-          }
-        } catch {
-          // A transient local Host failure should not leave collaboration inactive for the entire panel session.
-        } finally {
-          connection.abort();
-          onCollaboration?.(undefined);
-          if (token) {
-            try {
-              await post({ operation: 'unbind', token }, AbortSignal.timeout(1500));
-            } catch {
-              // The local Host may already be shutting down.
-            }
-          }
-        }
-        if (!signal.aborted) await waitForClubContextPoll(signal, clubContextRetryMs).catch(() => {});
-      }
+    function networkClient(window, binding, operation, extra = {}) {
+      const { accountId, sessionId, origin } = binding
+      const signal = operation === 'network-unbind' ? AbortSignal.timeout(4000)
+        : AbortSignal.any([binding.signal, AbortSignal.timeout(20000)])
+      return clubHostPost(window)({ ...extra, operation, accountId, sessionId, origin }, signal)
     }
 
     function ClubIcon({ size = 16 } = {}) {
@@ -583,7 +545,7 @@ window.__ModuleLoader__.load({
               'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads');
             frame.setAttribute('allow', 'clipboard-write');
             unbind = mountPersonalAgent({
-              frame, session, allowedOrigins, contextClient: startClubContextClient,
+              frame, session, allowedOrigins, networkClient,
               getWorkspaceId: getClubWorkspaceId, pluginVersion,
             });
             frame.src = accountUrl;

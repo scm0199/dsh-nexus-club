@@ -1,11 +1,11 @@
 {
   "name": "@local/dsh-nexus-club",
-  "version": "0.12.5",
+  "version": "0.13.0",
   "private": true,
-  "description": "Connect Harness to Club and execute Nexus Network conversation tasks",
+  "description": "Connect the user’s existing Harness Agent to Nexus Club and hosted Network tools",
   "type": "module",
   "engines": {
-    "dsh": "0.2.2-rc.5 || 0.3.0-rc.1"
+    "dsh": ">=0.3.0-rc.1 <0.4.0"
   },
   "exports": {
     ".": "./index.js",
@@ -16,7 +16,8 @@
     "client.js",
     "cordis.patch.yml",
     "README.md",
-    "account-collaboration-host.js"
+    "network-runtime.mjs",
+    "network-tools.mjs"
   ],
   "dsh": {
     "bundle": {
@@ -33,6 +34,7 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": "0.2.2-rc.5 || 0.3.0-rc.1"
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0"
   }
 }
