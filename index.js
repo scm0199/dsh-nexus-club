@@ -67,6 +67,8 @@ export function apply(ctx) {
       }
       if (active === current) {
         active.api = api
+        // Revisit unacknowledged notices on reconnect. In-flight groups keep their deadlines.
+        active.replay = true
         if (identity.version !== active.manifest.version) active.lastManifest = 0
         return reply({ version: active.manifest.version })
       }
