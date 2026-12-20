@@ -9,6 +9,7 @@ export const inject = ['connection', 'tools', 'agents', 'sessions', 'systemPromp
   'profileContext', 'workspaceController', 'sessionController']
 
 const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+const roomPattern = new RegExp('^' + uuid + '$')
 const sessionIdPattern = new RegExp('^session-' + uuid + '$')
 const accountPattern = new RegExp('^nexus:' + uuid + '$')
 const reply = (value, status = 200) => Response.json(value, { status, headers: { 'cache-control': 'no-store' } })
@@ -49,8 +50,8 @@ export function apply(ctx) {
       return reply({ ok: true })
     }
     if (packet.operation === 'network-diagnostics' && match) {
-      const entries = current.entries.filter(item => item.conversationId === packet.conversationId)
-      return reply({ entries, ready: Boolean(current.disposeTools) })
+      if (typeof packet.conversationId !== 'string' || !roomPattern.test(packet.conversationId)) return failure(400)
+      return reply(current.diagnostics(packet.conversationId))
     }
     if (packet.operation !== 'network-grant' || grant?.owner !== owner || typeof grant.agentId !== 'string') {
       return failure(400)

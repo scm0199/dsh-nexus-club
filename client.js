@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useLayoutEffect, useRef } = require('react');
     const panelId = 'dsh-nexus-club';
     const panelLabel = 'nexusclub';
-    const pluginVersion = "0.13.1";
+    const pluginVersion = "0.13.2";
     const defaultOrigin = 'https://47.82.182.133';
     const allowedOrigins = [defaultOrigin, 'https://47.82.182.133:8443'];
     const accountUrl = defaultOrigin + '/account?host=dsh';
@@ -417,14 +417,6 @@ window.__ModuleLoader__.load({
             void networkClient(window, bound, 'network-unbind').catch(() => {});
             return;
           }
-          if (data.type === 'diagnostics-request' && isUuid(data.requestId) && isUuid(data.conversationId)) {
-            const respond = ({ entries = [], ready = false }) => publish(bound, {
-              type: 'diagnostics-result', requestId: data.requestId, diagnostics: { state: bound.state, ready, entries },
-            });
-            void networkClient(window, bound, 'network-diagnostics', { conversationId: data.conversationId })
-              .then(respond, () => respond({}));
-            return;
-          }
         }
         if (data.type === 'detach' && binding.pageId && data.pageId === binding.pageId) {
           const detached = binding;
@@ -440,6 +432,20 @@ window.__ModuleLoader__.load({
           void collaborate(binding, data.requestId, data.job);
         } else if (data.type === 'diagnostics-request' && binding.pageId && data.pageId === binding.pageId &&
                    isUuid(data.requestId) && isUuid(data.conversationId)) {
+          if (networkClient) {
+            const bound = binding;
+            const respond = result => publish(bound, {
+              type: 'diagnostics-result', requestId: data.requestId,
+              diagnostics: Array.isArray(result?.entries) && typeof result.ready === 'boolean'
+                ? { state: bound.state, ready: result.ready, entries: result.entries,
+                  ...(typeof result.truncated === 'boolean' ? { truncated: result.truncated } : {}) }
+                : null,
+            });
+            if (!bound.sessionId) return respond(null);
+            void Promise.resolve().then(() => networkClient(window, bound, 'network-diagnostics',
+              { conversationId: data.conversationId })).then(respond, () => respond(null));
+            return;
+          }
           const diagnostics = {
             state: binding.state, ready: binding.state === 'connected' && Boolean(binding.collaborate),
             entries: binding.diagnostics.filter(entry => entry.conversationId === data.conversationId).map(entry => entry.row),

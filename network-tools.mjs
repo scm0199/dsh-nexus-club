@@ -35,7 +35,7 @@ export function registerNetworkTools(agent, { defineTool, catalog, invoke }) {
           exec.signal.throwIfAborted()
           let response
           try {
-            response = await invoke({ name, arguments: args }, exec.signal)
+            response = await invoke({ name, arguments: args }, exec.signal, exec.callId)
           } catch {
             exec.signal.throwIfAborted()
             throw new Error('Network service unavailable')

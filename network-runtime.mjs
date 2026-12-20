@@ -124,7 +124,20 @@ function registerScope(binding, agent, defineTool, once) {
         manifest.tuning ? JSON.stringify(manifest.tuning) : ''].join('\n\n'),
     }))
     disposers.push(registerNetworkTools(agent, {
-      defineTool, catalog, invoke: (req, signal) => call('call', req, signal),
+      defineTool, catalog, invoke: async (req, signal, callId) => {
+        // Only annotate a call observed on the exact notification turn.
+        // Normal user turns, including @nexus, never feed this trace.
+        const trace = !once && binding.agent === agent && binding.pending?.trace
+        const row = trace && trace.invocation(callId, req)
+        try {
+          const result = await call('call', req, signal)
+          if (row) trace.result(row, result, req.arguments)
+          return result
+        } catch (error) {
+          if (row) row.reason = signal.aborted ? 'cancelled' : 'service_unavailable'
+          throw error
+        }
+      },
     }))
     register({
       name: 'club_read_conversation',
@@ -169,6 +182,105 @@ function diagnosticId(value) {
     ? value : undefined
 }
 
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
+const eventId = value => typeof value === 'string' && uuid.test(value) ? value : undefined
+const traceActions = new Set(['question', 'answer', 'supplement', 'progress', 'owner-request',
+  'topic', 'change', 'propose-result', 'confirm-result'])
+const traceErrors = new Set(['invalid_arguments', 'invalid_request', 'disclosure_denied', 'invalid_topic',
+  'ambiguous_topic', 'retention_denied', 'missing_receipt', 'receipt_conflict', 'confirmation_mismatch',
+  'invalid_confirmation', 'invalid_owner_request', 'invalid_proposal', 'invalid_relation', 'invalid_reference',
+  'invalid_scope', 'source_unavailable', 'source_denied', 'source_changed', 'unverified_receipt',
+  'unsupported_capability', 'operation_failed'])
+const usageKeys = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']
+const tuningKeys = ['owner_confirmation', 'agent_inquiry', 'topic_generation']
+
+// The SDK logs tool/call before invoking the tool, then tool/result in model
+// order. Keep call IDs only until settlement. Never retain arguments, output,
+// provider errors, free-text reasons or tool names outside the hosted catalog.
+class NotificationTrace {
+  constructor(group, manifest, allowed) {
+    this.room = group.events[0].conversationId
+    this.allowed = allowed
+    this.calls = new Map()
+    const tuning = manifest.tuning
+    const sourceIds = group.events.slice(0, 512).map(e => eventId(e.sourceId)).filter(Boolean)
+    this.row = { sourceIds, sourceCount: group.events.length, attempt: (group.failures ?? 0) + 1,
+      truncated: sourceIds.length !== group.events.length, toolCount: 0, tools: [] }
+    if (tuningKeys.every(k => Number.isInteger(tuning?.[k]) && tuning[k] >= 1 && tuning[k] <= 10)) {
+      this.row.tuning = Object.fromEntries(tuningKeys.map(k => [k, tuning[k]]))
+    }
+  }
+  start(data) {
+    this.row.toolCount++
+    if (this.row.tools.length >= 64) {
+      this.row.truncated = true
+      return
+    }
+    const name = this.allowed.has(data.name) && data.name.length <= 48 ? data.name : 'other'
+    const row = { name, outcome: 'failed', reason: 'tool_failed' }
+    this.row.tools.push(row)
+    this.calls.set(data.callId, { row, start: Date.now() })
+  }
+  invocation(callId, { name, arguments: args }) {
+    const row = this.calls.get(callId)?.row
+    if (!row || row.name !== name || (args?.relation && args.relation !== this.room)) return
+    if (name === 'nexus_clarify' && args?.relation === this.room && traceActions.has(args.action)) {
+      row.action = args.action
+    }
+    return row
+  }
+  result(row, response, args) {
+    if (response?.ok !== true) {
+      if (traceErrors.has(response?.error?.code)) row.reason = response.error.code
+      return
+    }
+    const result = response.result
+    if (row.action) row.sourceId = eventId(args.source)
+    if (row.name === 'nexus_access' && result?.allowed === false) row.reason = 'access_denied'
+    if (row.action === 'topic') {
+      if (result?.updated === false) row.reason = 'topic_unchanged'
+      row.topicId = eventId(result?.id)
+      if (Number.isSafeInteger(result?.revision) && result.revision > 0) row.revision = result.revision
+    }
+    if (row.action === 'owner-request') row.confirmationId = eventId(result?.id)
+  }
+  finish(message) {
+    const call = this.calls.get(message?.toolCallId)
+    if (!call) {
+      this.row.truncated = true
+      return
+    }
+    this.calls.delete(message.toolCallId)
+    const { row, start } = call
+    row.durationMs = Math.max(0, Date.now() - start)
+    if (message.isError) {
+      if (row.reason === 'topic_unchanged' || row.reason === 'access_denied') row.reason = 'tool_failed'
+      return
+    }
+    if (row.reason === 'topic_unchanged' || row.reason === 'access_denied') row.outcome = 'skipped'
+    else {
+      row.outcome = 'success'
+      delete row.reason
+    }
+  }
+  usage(step) {
+    if (!Number.isSafeInteger(step?.inputTokens) || step.inputTokens < 0 ||
+        !Number.isSafeInteger(step.outputTokens) || step.outputTokens < 0) {
+      this.partial = true
+      if (this.row.usage) this.row.usage.partial = true
+      return
+    }
+    const usage = this.row.usage ??= {}
+    if (this.partial) usage.partial = true
+    for (const key of usageKeys) {
+      if (!Number.isSafeInteger(step[key]) || step[key] < 0) continue
+      const total = (usage[key] ?? 0) + step[key]
+      if (Number.isSafeInteger(total)) usage[key] = total
+      else usage.partial = true
+    }
+  }
+}
+
 // One binding owns one live DSH Session. Binding lifetime is independent of
 // panel subscriptions. On logout, cancellation invalidates in-flight tool calls.
 export class ClubBinding {
@@ -178,8 +290,28 @@ export class ClubBinding {
     this.notices = new NoticeQueue()
     this.pendingAcks = []
     this.entries = []
+    this.evictedRooms = new Set()
     this.once = new Map()
     this.backoff = 1000
+  }
+  remember(entry) {
+    this.entries.push(entry)
+    if (this.entries.length > 96) {
+      const { conversationId } = this.entries.shift()
+      if (eventId(conversationId)) {
+        this.evictedRooms.add(conversationId)
+        // Oldest room beyond the tracking limit becomes unknown, never a
+        // claim that the history for that room is complete.
+        if (this.evictedRooms.size > 1024) {
+          this.evictedRooms.delete(this.evictedRooms.values().next().value)
+          this.overflow = true
+        }
+      }
+    }
+  }
+  diagnostics(room) {
+    return { entries: this.entries.filter(item => item.conversationId === room),
+      ready: Boolean(this.disposeTools), truncated: this.evictedRooms.has(room) ? true : this.overflow ? undefined : false }
   }
   async call(route, body, signal = this.controller.signal) {
     const combined = AbortSignal.any([signal, this.controller.signal])
@@ -251,8 +383,15 @@ export class ClubBinding {
       pending.entered = true
     }
     if (!pending.entered || pending.turn == null || data.turn !== pending.turn) return
-    if (type === 'tool/result') pending.toolFailed = data.message?.isError === true
-    if (type === 'assistant/message') pending.model = data.message?.source
+    if (type === 'tool/call') pending.trace.start(data)
+    if (type === 'tool/result') {
+      pending.toolFailed = data.message?.isError === true
+      pending.trace.finish(data.message)
+    }
+    if (type === 'assistant/message') {
+      pending.model = data.message?.source
+      pending.trace.usage(data.usage)
+    }
     if (type === 'turn/end' && pending.reason == null) pending.reason = data.reason?.kind
   }
   async deliver(agent, group) {
@@ -262,8 +401,8 @@ export class ClubBinding {
     const msg = this.createUserMessage({ source: { kind: 'nexus-network' }, content: [{ type: 'text', text }] })
     const began = Date.now()
     const model = agent.model?.current?.()
-    const pending = this.pending = { messageId: msg.id }
     const allowed = new Set(['club_read_conversation', ...this.manifest.tools.map(tool => tool.name)])
+    const pending = this.pending = { messageId: msg.id, trace: new NotificationTrace(group, this.manifest, allowed) }
     let unguard, success = false, action = 'guard-unavailable'
     try {
       if (typeof agent.ctx.tools.guard !== 'function') throw Error('Network guard unavailable')
@@ -292,14 +431,15 @@ export class ClubBinding {
     } finally {
       if (typeof unguard === 'function') unguard()
       this.pending = undefined
-      this.entries.push({ conversationId: group.events[0].conversationId, sourceId: group.events[0].sourceId,
-        requestId: msg.id, time: new Date().toISOString(), stage: 'model', outcome: success ? 'success' : 'incomplete',
+      if (pending.trace.calls.size) pending.trace.row.truncated = true
+      this.remember({ conversationId: group.events[0].conversationId, sourceId: eventId(group.events[0].sourceId),
+        ...pending.trace.row,
+        requestId: eventId(msg.id), time: new Date().toISOString(), stage: 'model', outcome: success ? 'success' : 'incomplete',
         action: success ? 'delivered' : action,
         deliveryStage: success ? 'persisted' : group.failures >= retryDelays.length ? 'isolated' : 'retry',
         modelProvider: diagnosticId(pending.model?.provider ?? model?.provider), modelId: diagnosticId(pending.model?.model ?? model?.model),
         durationMs: Date.now() - began, finishReason: success ? 'stop' :
           ['max-tokens','aborted','error'].includes(pending.reason) ? pending.reason : 'other' })
-      if (this.entries.length > 96) this.entries.shift()
     }
   }
   async tick() {
@@ -330,9 +470,8 @@ export class ClubBinding {
     if ((page.version && page.version !== this.manifest.version) ||
         Date.now() - this.lastManifest > 300000) await this.refresh()
     this.notices.add(page.events, Date.now(), item => {
-      this.entries.push({ conversationId: item.conversationId, sourceId: item.sourceId,
+      this.remember({ conversationId: item?.conversationId, sourceId: eventId(item?.sourceId),
         time: new Date().toISOString(), stage: 'adapter', outcome: 'invalid-request', deliveryStage: 'isolated' })
-      if (this.entries.length > 96) this.entries.shift()
     })
     this.cursor = page.nextCursor
     const agent = await this.attach()
