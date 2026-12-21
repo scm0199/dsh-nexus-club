@@ -128,13 +128,13 @@ function registerScope(binding, agent, defineTool, once) {
         // Only annotate a call observed on the exact notification turn.
         // Normal user turns, including @nexus, never feed this trace.
         const trace = !once && binding.agent === agent && binding.pending?.trace
-        const row = trace && trace.invocation(callId, req)
+        const invocation = trace && trace.invocation(callId, req)
         try {
           const result = await call('call', req, signal)
-          if (row) trace.result(row, result, req.arguments)
+          if (invocation) trace.result(invocation, result, req.arguments)
           return result
         } catch (error) {
-          if (row) row.reason = signal.aborted ? 'cancelled' : 'service_unavailable'
+          if (invocation) invocation.row.reason = signal.aborted ? 'cancelled' : 'service_unavailable'
           throw error
         }
       },
@@ -185,12 +185,14 @@ function diagnosticId(value) {
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const eventId = value => typeof value === 'string' && uuid.test(value) ? value : undefined
 const traceActions = new Set(['question', 'answer', 'supplement', 'progress', 'owner-request',
-  'topic', 'change', 'propose-result', 'confirm-result'])
+  'topic', 'change', 'propose-result', 'confirm-result', 'review', 'resolve'])
 const traceErrors = new Set(['invalid_arguments', 'invalid_request', 'disclosure_denied', 'invalid_topic',
   'ambiguous_topic', 'retention_denied', 'missing_receipt', 'receipt_conflict', 'confirmation_mismatch',
   'invalid_confirmation', 'invalid_owner_request', 'invalid_proposal', 'invalid_relation', 'invalid_reference',
   'invalid_scope', 'source_unavailable', 'source_denied', 'source_changed', 'unverified_receipt',
-  'unsupported_capability', 'operation_failed'])
+  'unsupported_capability', 'operation_failed', 'invalid_review', 'invalid_initiative', 'invalid_owner_source', 'stale_owner_source', 'both_owners_required', 'human_evidence_required'])
+const reviewDecisions = new Set(['aligned', 'insufficient', 'disputed', 'waiting', 'declined', 'no-action'])
+const topicChecks = new Set(['skip', 'create', 'update'])
 const usageKeys = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']
 const tuningKeys = ['owner_confirmation', 'agent_inquiry', 'topic_generation']
 
@@ -216,33 +218,48 @@ class NotificationTrace {
       this.row.truncated = true
       return
     }
-    const name = this.allowed.has(data.name) && data.name.length <= 48 ? data.name : 'other'
-    const row = { name, outcome: 'failed', reason: 'tool_failed' }
+    const listed = this.allowed.has(data.name)
+    const name = listed && data.name.length <= 48 ? data.name : 'other'
+    const row = { name, outcome: 'failed', reason: listed ? 'tool_failed' : 'outside_catalog' }
     this.row.tools.push(row)
     this.calls.set(data.callId, { row, start: Date.now() })
   }
+  blocked(callId) {
+    // An unknown name alone does not establish that our guard rejected it.
+    const row = callId != null && this.calls.get(callId)?.row
+    if (row?.reason === 'outside_catalog') row.reason = 'host_guard_blocked'
+  }
   invocation(callId, { name, arguments: args }) {
-    const row = this.calls.get(callId)?.row
+    const call = this.calls.get(callId)
+    const row = call?.row
     if (!row || row.name !== name || (args?.relation && args.relation !== this.room)) return
     if (name === 'nexus_clarify' && args?.relation === this.room && traceActions.has(args.action)) {
       row.action = args.action
     }
-    return row
+    return call
   }
-  result(row, response, args) {
+  result(call, response, args) {
+    const { row } = call
     if (response?.ok !== true) {
-      if (traceErrors.has(response?.error?.code)) row.reason = response.error.code
+      row.reason = traceErrors.has(response?.error?.code) ? response.error.code : 'hosted_tool_failed'
       return
     }
     const result = response.result
     if (row.action) row.sourceId = eventId(args.source)
+    // Only Network's accepted values are evidence. Wait for the matching
+    // successful SDK result before putting them in the exported row.
+    if (row.action === 'review') {
+      const topicCheck = result?.topicCheck ?? result?.topic_check
+      if (reviewDecisions.has(result?.decision)) call.decision = result.decision
+      if (topicChecks.has(topicCheck)) call.topicCheck = topicCheck
+    }
     if (row.name === 'nexus_access' && result?.allowed === false) row.reason = 'access_denied'
-    if (row.action === 'topic') {
+    if (row.action === 'topic' || row.action === 'review') {
       if (result?.updated === false) row.reason = 'topic_unchanged'
-      row.topicId = eventId(result?.id)
+      row.topicId = eventId(row.action === 'review' ? result?.topicId : result?.id)
       if (Number.isSafeInteger(result?.revision) && result.revision > 0) row.revision = result.revision
     }
-    if (row.action === 'owner-request') row.confirmationId = eventId(result?.id)
+    if (row.action === 'owner-request' || row.action === 'resolve') row.confirmationId = eventId(result?.id)
   }
   finish(message) {
     const call = this.calls.get(message?.toolCallId)
@@ -261,6 +278,8 @@ class NotificationTrace {
     else {
       row.outcome = 'success'
       delete row.reason
+      if (call.decision) row.decision = call.decision
+      if (call.topicCheck) row.topicCheck = call.topicCheck
     }
   }
   usage(step) {
@@ -410,7 +429,10 @@ export class ClubBinding {
         if (!pending.entered) return
         if (pending.turn != null && exec.turn != null && exec.turn !== pending.turn) return
         if (exec.turn == null && pending.reason) return
-        if (!allowed.has(exec.definition?.name)) return 'Unavailable during a Network notification'
+        if (!allowed.has(exec.definition?.name)) {
+          pending.trace.blocked(exec.callId)
+          return 'Unavailable during a Network notification'
+        }
       })
       if (typeof unguard !== 'function') throw Error('Network guard unavailable')
       action = 'turn-incomplete'
@@ -432,6 +454,10 @@ export class ClubBinding {
       if (typeof unguard === 'function') unguard()
       this.pending = undefined
       if (pending.trace.calls.size) pending.trace.row.truncated = true
+      // A persisted retry is a host receipt only. Business results live in Network.
+      if (success && group.failures > 0 && pending.trace.row.toolCount === 0) {
+        pending.trace.row.retryWithoutTools = true
+      }
       this.remember({ conversationId: group.events[0].conversationId, sourceId: eventId(group.events[0].sourceId),
         ...pending.trace.row,
         requestId: eventId(msg.id), time: new Date().toISOString(), stage: 'model', outcome: success ? 'success' : 'incomplete',
