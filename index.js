@@ -59,18 +59,16 @@ export function apply(ctx) {
     if (current && current.sessionId === sessionId && current.owner !== owner) return failure(409)
     const api = transport(origin, grant.token)
     const seq = ++generation
+    let identity
     if (match && current.agentId === grant.agentId) {
       // Preserve the pending queue on UI reload and refresh the authorization.
       const active = current
-      const identity = await api('manifest', undefined, request.signal)
-      if (seq !== generation || identity.owner !== owner || identity.agentId !== active.agentId) {
+      identity = await api('manifest', undefined, request.signal)
+      if (seq !== generation || request.signal.aborted || identity.owner !== owner || identity.agentId !== active.agentId) {
         return failure(409)
       }
       if (active === current) {
-        active.api = api
-        // Revisit unacknowledged notices on reconnect. In-flight groups keep their deadlines.
-        active.replay = true
-        if (identity.version !== active.manifest.version) active.lastManifest = 0
+        active.renew(api, identity)
         return reply({ version: active.manifest.version })
       }
       // The prior token may have expired on a concurrent poll while the UI
@@ -81,7 +79,9 @@ export function apply(ctx) {
       ctx, api, defineTool, createUserMessage, onExpired: release })
     binding.origin = origin
     try {
-      await binding.refresh()
+      // A concurrent 401 may have closed the old binding while the new
+      // grant was being verified. Reuse that response, never the old grant.
+      await binding.refresh(identity)
       if (generation !== seq || request.signal.aborted) {
         binding.close()
         return failure(409)

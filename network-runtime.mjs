@@ -6,6 +6,7 @@ const origins = new Set(['https://47.82.182.133', 'https://47.82.182.133:8443'])
 const ordinaryDefaults = new Set(['nexus_read', 'nexus_discover', 'nexus_query', 'nexus_lint',
   'nexus_stage', 'nexus_ingest', 'nexus_save'])
 const retryDelays = [2000, 8000, 30000]
+const manifestInterval = 300000
 const allowedEvents = new Set(['human', 'agent', 'handoff', 'owner'])
 const output = {
   schema: { type: 'object', additionalProperties: true },
@@ -94,8 +95,7 @@ function checkedManifest(data, owner, agentId) {
   return data
 }
 
-function registerScope(binding, agent, defineTool, once) {
-  const { manifest } = binding
+function registerScope(binding, agent, defineTool, once, manifest = binding.manifest) {
   const allowed = new Set(manifest.ordinaryTools ?? ordinaryDefaults)
   const catalog = once ? manifest.tools.filter(t => allowed.has(t.name)) : manifest.tools
   const disposers = []
@@ -416,14 +416,22 @@ export class ClubBinding {
       combined.throwIfAborted()
       return result
     } catch (err) {
-      if (err.status === 401 && api === this.api) this.onExpired?.(this)
+      const denied = err.status === 401 || (err.status === 403 &&
+        (route === 'manifest' || route === 'events' || route.startsWith('events?')))
+      if (denied && api === this.api && !this.controller.signal.aborted) this.expire()
       throw err
     }
+  }
+  expire() {
+    if (this.onExpired) this.onExpired(this)
+    else this.close()
   }
   close() {
     this.controller.abort()
     clearTimeout(this.timer)
+    this.nextManifest = undefined
     this.disposeTools?.()
+    this.disposeTools = undefined
     for (const { stop } of this.once.values()) stop()
     this.once.clear()
   }
@@ -441,15 +449,73 @@ export class ClubBinding {
       this.once.delete(session)
     }
   }
-  async refresh() {
-    const data = checkedManifest(await this.call('manifest'), this.owner, this.agentId)
-    if (this.manifest?.version !== data.version || JSON.stringify(this.manifest?.tuning) !== JSON.stringify(data.tuning)) {
-      this.disposeTools?.()
-      this.disposeTools = undefined
-      this.manifest = data
-    }
+  async refresh(prefetched) {
+    // Cold start must have a verified protocol before the inbox can run.
+    const data = checkedManifest(prefetched ?? await this.call('manifest'), this.owner, this.agentId)
+    this.controller.signal.throwIfAborted()
+    if (!this.manifest) this.manifest = data
+    else this.nextManifest = data
     this.lastManifest = Date.now()
     await this.attach()
+  }
+  renew(api, data) {
+    this.controller.signal.throwIfAborted()
+    this.nextManifest = checkedManifest(data, this.owner, this.agentId)
+    this.api = api
+    this.refreshing = undefined
+    this.refreshDelay = 0
+    this.lastManifest = Date.now()
+    // Revisit unacknowledged notices without moving existing deadlines.
+    this.replay = true
+  }
+  deferRefresh() {
+    this.refreshDelay = Math.min(60000, (this.refreshDelay || 1000) * 2)
+    this.refreshAfter = Date.now() + this.refreshDelay
+  }
+  async refreshInBackground(version) {
+    if (this.refreshing || this.nextManifest || this.controller.signal.aborted) return
+    const now = Date.now()
+    const changed = version && version !== this.manifest.version
+    if (this.refreshDelay) {
+      if (now < this.refreshAfter) return
+    } else if (!changed && now - this.lastManifest < manifestInterval) return
+    // The request belongs to this exact grant. Its retry clock must never
+    // back off event polling, notification delivery or acknowledgements.
+    const api = this.api
+    this.refreshing = api
+    try {
+      const data = await this.call('manifest')
+      if (api !== this.api || this.controller.signal.aborted) return
+      if ((data?.owner && data.owner !== this.owner) || (data?.agentId && data.agentId !== this.agentId)) {
+        return this.expire()
+      }
+      this.nextManifest = checkedManifest(data, this.owner, this.agentId)
+    } catch {
+      if (api === this.api && !this.controller.signal.aborted) this.deferRefresh()
+    } finally {
+      if (this.refreshing === api) this.refreshing = undefined
+    }
+  }
+  installPending(agent) {
+    const data = this.nextManifest
+    if (!data || this.pending || agent.status !== 'idle' || agent !== this.ctx.agents.get(this.sessionId)) return
+    this.nextManifest = undefined
+    if (this.manifest.version !== data.version || JSON.stringify(this.manifest.tuning) !== JSON.stringify(data.tuning)) {
+      // DSH registers by name. Restore the previous scope if a new
+      // definition fails, keeping the prompt and the tools on one version.
+      this.disposeTools()
+      this.disposeTools = undefined
+      try {
+        this.disposeTools = registerScope(this, agent, this.defineTool, false, data)
+        this.manifest = data
+      } catch {
+        this.deferRefresh()
+        this.disposeTools = registerScope(this, agent, this.defineTool, false)
+        return
+      }
+    }
+    this.lastManifest = Date.now()
+    this.refreshDelay = 0
   }
   async attach() {
     let agent = this.ctx.agents.get(this.sessionId)
@@ -458,9 +524,11 @@ export class ClubBinding {
     if (!agent || this.ctx.agents.get(this.sessionId) !== agent) throw Error('DSH session unavailable')
     if (agent !== this.agent || !this.disposeTools) {
       this.disposeTools?.()
+      this.disposeTools = undefined
       this.agent = agent
       this.disposeTools = registerScope(this, agent, this.defineTool, false)
     }
+    this.installPending(agent)
     return agent
   }
   track(session, event) {
@@ -551,7 +619,7 @@ export class ClubBinding {
       if ((await this.call('ack', { cursors })).ok !== true) throw Error('ACK unavailable')
       this.pendingAcks.splice(0, cursors.length)
     }
-    if (this.ctx.agents.get(this.sessionId) !== this.agent) await this.attach()
+    if (this.ctx.agents.get(this.sessionId) !== this.agent || !this.disposeTools || this.nextManifest) await this.attach()
     if (this.agent?.status !== 'idle') return 1000
     if (this.replay) {
       this.cursor = undefined
@@ -568,15 +636,15 @@ export class ClubBinding {
       }
       last = event.cursor
     }
-    if ((page.version && page.version !== this.manifest.version) ||
-        Date.now() - this.lastManifest > 300000) await this.refresh()
     this.notices.add(page.events, Date.now(), item => {
       this.remember({ conversationId: item?.conversationId, sourceId: eventId(item?.sourceId),
         time: new Date().toISOString(), stage: 'adapter', outcome: 'invalid-request', deliveryStage: 'isolated' })
     })
     this.cursor = page.nextCursor
+    void this.refreshInBackground(page.version)
     const agent = await this.attach()
     while (this.notices.groups.size) {
+      this.controller.signal.throwIfAborted()
       const now = Date.now()
       const group = this.notices.next(now)
       if (!group || agent.status !== 'idle') {
@@ -598,6 +666,7 @@ export class ClubBinding {
       this.notices.groups.delete(group.key)
       for (const item of group.events) this.notices.ids.delete(item.id)
       this.pendingAcks.push(...group.cursors)
+      this.installPending(agent)
     }
     return this.pendingAcks.length ? 1 : 2500
   }
