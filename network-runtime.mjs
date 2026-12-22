@@ -130,13 +130,24 @@ function registerScope(binding, agent, defineTool, once, manifest = binding.mani
   }
   const call = (route, body, signal) => binding.call(route, body, AbortSignal.any([signal, scope.signal]))
   const register = (tool) => {
-    disposers.push(agent.ctx.tools.register(defineTool({
+    const definition = defineTool({
       ...tool, output,
       async execute(args, exec) {
         if (exec.agent !== agent || scope.signal.aborted) throw Error('Nexus session unavailable')
         return tool.execute(args, exec)
       },
-    })))
+    })
+    // DSH restrictions cover inherited tools only. Offer this owner-only
+    // local tool dynamically, preserving the unscoped registry for DSH.
+    if (!once && tool.name === 'club_input' && typeof agent.ctx.tools.include === 'function') {
+      const visible = viewer => !viewer || binding.pending?.maskedTurn == null
+      disposers.push(agent.ctx.tools.include({
+        get: (name, viewer) => name === definition.name && visible(viewer) ? definition : undefined,
+        getAll: viewer => visible(viewer) ? [definition] : [],
+      }))
+    } else {
+      disposers.push(agent.ctx.tools.register(definition))
+    }
   }
   try {
     const names = [...catalog.map(t => t.name), 'club_read_conversation', 'club_input', 'club_handoff']
@@ -595,12 +606,21 @@ export class ClubBinding {
     const model = agent.model?.current?.()
     const allowed = new Set(['club_read_conversation', ...this.manifest.tools.map(tool => tool.name)])
     const pending = this.pending = { messageId: msg.id, trace: new NotificationTrace(group, this.manifest, allowed) }
-    let unguard, success = false, action = 'guard-unavailable'
+    let unguard, offClaim, offEnd, unmask, success = false, action = 'guard-unavailable'
+    const restore = () => {
+      const release = unmask
+      unmask = undefined
+      pending.maskedTurn = undefined
+      release?.()
+    }
     try {
-      if (typeof agent.ctx.tools.guard !== 'function') throw Error('Network guard unavailable')
+      if (typeof agent.ctx.tools.guard !== 'function' || typeof agent.ctx.tools.restrict !== 'function') {
+        throw Error('Network guard unavailable')
+      }
       unguard = agent.ctx.tools.guard(exec => {
-        if (!pending.entered) return
-        if (pending.turn != null && exec.turn != null && exec.turn !== pending.turn) return
+        if (!pending.entered && pending.maskedTurn == null) return
+        const turn = pending.maskedTurn ?? pending.turn
+        if (turn != null && exec.turn != null && exec.turn !== turn) return
         if (exec.turn == null && pending.reason) return
         if (!allowed.has(exec.definition?.name)) {
           pending.trace.blocked(exec.callId)
@@ -608,6 +628,18 @@ export class ClubBinding {
         }
       })
       if (typeof unguard !== 'function') throw Error('Network guard unavailable')
+      // DSH captures the model's tool list just after claiming the message,
+      // before user/message. Do not mask a personal turn ahead of the notice.
+      offClaim = this.ctx.on('agent/inbox/claimed', ({ agent: target, message, turn }) => {
+        if (target !== agent || message.id !== msg.id || turn == null || unmask) return
+        unmask = agent.ctx.tools.restrict({ allow: [] })
+        pending.maskedTurn = turn
+      })
+      // A rejected step can end before user/message. Keep this independent
+      // of the active binding and restore before the next queued turn.
+      offEnd = this.ctx.on('session/event', (session, event) => {
+        if (session === agent.session && event.type === 'turn/end' && event.data.turn === pending.maskedTurn) restore()
+      })
       action = 'turn-incomplete'
       agent.followup(msg)
       await agent.whenIdle()
@@ -626,8 +658,16 @@ export class ClubBinding {
       for (const item of group.events) pending.trace.reviewedRefs.delete(item.ref)
       return pending.trace.reviewedRefs
     } finally {
+      offClaim?.()
+      offEnd?.()
+      restore()
       if (typeof unguard === 'function') unguard()
       this.pending = undefined
+      // An interrupted step can put its claim back at the head of the DSH
+      // inbox. Only the plugin should retry this exact undelivered message.
+      if (!pending.entered && action !== 'guard-unavailable') {
+        try { agent.inbox?.remove(msg.id) } catch { /* Agent already disposed. */ }
+      }
       if (pending.trace.calls.size) pending.trace.row.truncated = true
       // A persisted retry is a host receipt only. Business results live in Network.
       if ((success || action === 'tool-failed') && group.failures > 0 && pending.trace.row.toolCount === 0) {
