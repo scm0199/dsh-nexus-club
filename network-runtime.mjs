@@ -337,7 +337,10 @@ class NotificationTrace {
         call.waiting_on = result.waiting_on
       }
     }
-    if (row.action === 'question' && result?.relation === this.room) {
+    if (row.action === 'question' && result?.status === 'reconsider' && result.sent === false) {
+      // The scoped invocation identifies the original source. No outgoing receipt exists.
+      call.skipReason = 'reconsider'
+    } else if (row.action === 'question' && result?.relation === this.room) {
       if (['blocking', 'owner-intent'].includes(result.initiative)) call.initiative = result.initiative
       call.receiptId = eventId(result.receipt)
       call.sourceId = eventId(result.source)
@@ -346,9 +349,9 @@ class NotificationTrace {
       call.receiptId = eventId(result?.receipt)
       call.selected = eventId(result?.selected)
     }
-    if (row.name === 'nexus_access' && result?.allowed === false) row.reason = 'access_denied'
+    if (row.name === 'nexus_access' && result?.allowed === false) call.skipReason = 'access_denied'
     if (row.action === 'topic' || row.action === 'review') {
-      if (result?.updated === false) row.reason = 'topic_unchanged'
+      if (result?.updated === false) call.skipReason = 'topic_unchanged'
       row.topicId = eventId(row.action === 'review' ? result?.topicId : result?.id)
       if (Number.isSafeInteger(result?.revision) && result.revision > 0) row.revision = result.revision
     }
@@ -413,13 +416,13 @@ class NotificationTrace {
     const { row, start } = call
     row.durationMs = Math.max(0, Date.now() - start)
     this.settle(call, message.isError || call.invalidBatch)
-    if (message.isError || call.invalidBatch || call.failedCount) {
-      if (row.reason === 'topic_unchanged' || row.reason === 'access_denied') row.reason = 'tool_failed'
-      return
-    }
+    if (message.isError || call.invalidBatch || call.failedCount) return
     if (call.reviewRef) this.reviewedRefs.add(call.reviewRef)
-    if (row.reason === 'topic_unchanged' || row.reason === 'access_denied') row.outcome = 'skipped'
-    else {
+    if (call.skipReason) {
+      row.outcome = 'skipped'
+      row.reason = call.skipReason
+      if (call.skipReason === 'reconsider' && call.source) row.sourceId = call.source
+    } else {
       row.outcome = 'success'
       delete row.reason
       if (call.decision) row.decision = call.decision
