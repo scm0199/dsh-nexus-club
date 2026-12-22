@@ -8,6 +8,8 @@ const ordinaryDefaults = new Set(['nexus_read', 'nexus_discover', 'nexus_query',
 const retryDelays = [2000, 8000, 30000]
 const manifestInterval = 300000
 const allowedEvents = new Set(['human', 'agent', 'handoff', 'owner'])
+const maxReviewedRefs = 512
+const clubRef = (room, source) => `club:${room}:${source}`
 const output = {
   schema: { type: 'object', additionalProperties: true },
   render: (_, result) => [{ type: 'text', text: JSON.stringify(result) }],
@@ -46,6 +48,25 @@ export class NoticeQueue {
   constructor() {
     this.groups = new Map()
     this.ids = new Set()
+    this.reviewedRefs = new Set()
+    this.highestCursor = 0
+  }
+  rememberReviews(refs) {
+    // The inbox can lag behind a tool call. Infra makes (agent, ref) unique.
+    // Eviction only costs an extra turn, never an unearned ACK.
+    for (const ref of refs) {
+      this.reviewedRefs.add(ref)
+      if (this.reviewedRefs.size > maxReviewedRefs) this.reviewedRefs.delete(this.reviewedRefs.values().next().value)
+    }
+  }
+  takeReview(group) {
+    // Owner replies can reuse the original question's sourceId. Never
+    // substitute a review for another type of notice or a failed turn.
+    const [item] = group.events
+    if (group.failures || group.replayed || group.events.length !== 1 || item.kind !== 'agent') return false
+    if (item.direction !== 'received' && item.direction !== 'result') return false
+    if (!eventId(item.conversationId) || !eventId(item.sourceId)) return false
+    return item.ref === clubRef(item.conversationId, item.sourceId) && this.reviewedRefs.delete(item.ref)
   }
   add(events, now, invalid) {
     for (const item of events) {
@@ -58,7 +79,10 @@ export class NoticeQueue {
       if (this.ids.has(item.id)) continue
       const { id, kind, conversationId, sourceId, direction, ref } = item
       const key = kind === 'human' ? 'human:' + conversationId : 'notice:' + id
-      const group = this.groups.get(key) ?? { key, first: now, events: [], cursors: [], failures: 0 }
+      // A renewal can re-read an isolated failure with a fresh retry count.
+      const replayed = item.cursor <= this.highestCursor
+      if (item.cursor > this.highestCursor) this.highestCursor = item.cursor
+      const group = this.groups.get(key) ?? { key, first: now, events: [], cursors: [], failures: 0, replayed }
       group.cursors.push(item.cursor)
       group.events.push({ id, kind, conversationId, sourceId, direction, ref })
       group.due = kind === 'human' ? Math.min(group.first + 10000, now + 3000) : now
@@ -206,6 +230,7 @@ class NotificationTrace {
     this.room = group.events[0].conversationId
     this.allowed = allowed
     this.calls = new Map()
+    this.reviewedRefs = new Set()
     // Keep outstanding operations on the sealed batch, not the session or
     // the bounded diagnostics array. No arguments or output bodies survive.
     this.failed = group.failed ??= new Map()
@@ -235,7 +260,7 @@ class NotificationTrace {
   invocation(callId, { name, arguments: args }) {
     const call = this.calls.get(callId)
     const row = call?.row
-    if (!row || row.name !== name) return
+    if (!callId || !row || row.name !== name) return
     if (args?.relation && args.relation !== this.room) {
       call.foreign = true
       return
@@ -265,6 +290,9 @@ class NotificationTrace {
     // Only Network's accepted values are evidence. Wait for the matching
     // successful SDK result before putting them in the exported row.
     if (row.action === 'review') {
+      if (call.source && result?.source === call.source && eventId(this.room)) {
+        call.reviewRef = clubRef(this.room, call.source)
+      }
       const topicCheck = result?.topicCheck ?? result?.topic_check
       if (reviewDecisions.has(result?.decision)) call.decision = result.decision
       if (topicChecks.has(topicCheck)) call.topicCheck = topicCheck
@@ -343,6 +371,7 @@ class NotificationTrace {
       if (row.reason === 'topic_unchanged' || row.reason === 'access_denied') row.reason = 'tool_failed'
       return
     }
+    if (call.reviewRef) this.reviewedRefs.add(call.reviewRef)
     if (row.reason === 'topic_unchanged' || row.reason === 'access_denied') row.outcome = 'skipped'
     else {
       row.outcome = 'success'
@@ -429,6 +458,7 @@ export class ClubBinding {
   close() {
     this.controller.abort()
     clearTimeout(this.timer)
+    this.notices.reviewedRefs.clear()
     this.nextManifest = undefined
     this.disposeTools?.()
     this.disposeTools = undefined
@@ -593,6 +623,8 @@ export class ClubBinding {
       if (!await this.ctx.sessions.flush(agent.session)) throw Error('Network turn not persisted')
       this.controller.signal.throwIfAborted()
       success = true
+      for (const item of group.events) pending.trace.reviewedRefs.delete(item.ref)
+      return pending.trace.reviewedRefs
     } finally {
       if (typeof unguard === 'function') unguard()
       this.pending = undefined
@@ -657,7 +689,10 @@ export class ClubBinding {
         return delay
       }
       try {
-        await this.deliver(agent, group)
+        if (!this.notices.takeReview(group)) {
+          const reviews = await this.deliver(agent, group)
+          this.notices.rememberReviews(reviews)
+        }
       } catch {
         this.controller.signal.throwIfAborted()
         this.notices.postpone(group, Date.now())
