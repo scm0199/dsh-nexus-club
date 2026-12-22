@@ -276,7 +276,10 @@ class NotificationTrace {
       call.foreign = true
       return
     }
-    if (name === 'nexus_record') call.source = eventId(args?.receipt)
+    if (Array.isArray(args?.batch)) {
+      call.batchSize = args.batch.length
+      if (name === 'nexus_record' && args.relation === this.room) call.receipts = args.batch.map(eventId)
+    } else if (name === 'nexus_record') call.source = eventId(args?.receipt)
     if (name === 'nexus_clarify' && args?.relation === this.room && traceActions.has(args.action)) {
       row.action = args.action
       call.source = eventId(args.source)
@@ -297,6 +300,29 @@ class NotificationTrace {
       return
     }
     const result = response.result
+    if (call.batchSize != null) {
+      const items = result?.items
+      const matches = (item, i) => {
+        if (item?.ok === false) return true
+        if (item?.ok !== true) return false
+        return !call.receipts || (call.receipts[i] && item.result?.entry === call.receipts[i] &&
+          item.result.relation === this.room)
+      }
+      const failures = Array.isArray(items) && items.filter(item => item?.ok === false)
+      if (!failures || !items.length || items.length !== call.batchSize || !items.every(matches) ||
+          result.failedCount !== failures.length || result.complete !== (failures.length === 0)) {
+        row.reason = 'hosted_tool_failed'
+        call.invalidBatch = true
+        return
+      }
+      if (failures.length) {
+        const code = failures[0].error?.code
+        row.reason = traceErrors.has(code) ? code : 'hosted_tool_failed'
+        call.failedCount = failures.length
+      }
+      call.accepted = call.receipts?.filter((id, i) => items[i].ok)
+      return
+    }
     if (row.action && row.action !== 'question') row.sourceId = call.source
     // Only Network's accepted values are evidence. Wait for the matching
     // successful SDK result before putting them in the exported row.
@@ -337,10 +363,19 @@ class NotificationTrace {
     const operation = call.foreign ? 'foreign' : row.name + ':' + (row.action ?? '')
     const key = operation + ':' + (source ?? '')
     if (error) {
+      if (call.receipts?.length && call.receipts.every(Boolean)) {
+        for (const id of call.receipts) this.failed.set(operation + ':' + id, { reason: row.reason })
+        return
+      }
       this.failed.set(key, { vote, reason: row.reason })
       return
     }
+    // A delivered batch can report item errors. The Agent sees each one and
+    // chooses what to repair. Never replay successful items on its behalf.
+    for (const id of call.accepted ?? []) this.failed.delete(operation + ':' + id)
+    if (call.failedCount && call.failedCount === call.batchSize) return
     if (!call.foreign) this.catalogSuccess = true
+    if (call.failedCount) return
     this.failed.delete(key)
     if (source) this.failed.delete(operation + ':')
     if (row.action === 'confirm-result' && call.receiptId && call.selected && source) {
@@ -377,8 +412,8 @@ class NotificationTrace {
     this.calls.delete(message.toolCallId)
     const { row, start } = call
     row.durationMs = Math.max(0, Date.now() - start)
-    this.settle(call, message.isError)
-    if (message.isError) {
+    this.settle(call, message.isError || call.invalidBatch)
+    if (message.isError || call.invalidBatch || call.failedCount) {
       if (row.reason === 'topic_unchanged' || row.reason === 'access_denied') row.reason = 'tool_failed'
       return
     }
