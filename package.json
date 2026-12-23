@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-nexus-club",
-  "version": "0.13.9",
+  "version": "0.13.10",
   "private": true,
   "description": "Connect the user’s existing Harness Agent to Nexus Club and hosted Network tools",
   "type": "module",

@@ -192,7 +192,9 @@ function registerScope(binding, agent, defineTool, once, manifest = binding.mani
     })
     register({
       name: 'club_input',
-      description: 'Make a temporary source from a specific excerpt the user explicitly asked to save. Pass ref into nexus_stage. Never import the entire Session.',
+      description: once
+        ? 'Make a temporary source from a specific excerpt the user explicitly asked to save. Pass ref into nexus_stage. Never import the entire Session.'
+        : 'Make a temporary source from a minimal excerpt the owner permits retaining, following the Knowledge Network protocol. Pass ref into nexus_stage. Never import the entire Session.',
       parameters: { text: { type: 'string', required: true } },
       async execute({ text }, exec) { return call('input', { text }, exec.signal) },
     })
