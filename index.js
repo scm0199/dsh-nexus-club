@@ -1,4 +1,5 @@
 import { lstat, mkdir } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createUserMessage } from '@deepseek-ai/dsh-llm/message'
@@ -15,14 +16,105 @@ const accountPattern = new RegExp('^nexus:' + uuid + '$')
 const reply = (value, status = 200) => Response.json(value, { status, headers: { 'cache-control': 'no-store' } })
 const failure = status => reply({ error: 'network-unavailable' }, status)
 
+function classify(error) {
+  const { status, name } = error ?? {}
+  if (status === 401 || status === 403) return 'unauthorized'
+  if (name === 'TimeoutError' || status === 408) return 'timeout'
+  if (status === 429) return 'busy'
+  if ((status && status < 500) || name === 'SyntaxError' || error?.code === 'invalid_manifest') return 'invalid'
+  return 'unavailable'
+}
+
 // Only one active Club account in this host profile. Never fall back to the
 // last session for another account. Keep the bearer in process memory only.
 export function apply(ctx) {
-  let current
-  let generation = 0
+  let current, startup
+  const reserved = new Map()
   function release(binding) {
     if (binding === current) current = undefined
     binding?.close()
+  }
+
+  function cancelStartup() {
+    const job = startup
+    startup = undefined
+    if (!job) return
+    clearTimeout(job.timer)
+    job.controller.abort()
+    job.candidate?.close()
+    job.notify?.()
+  }
+
+  // The desktop worker owns initialization, independent of a mounted iframe.
+  // A new grant supersedes all outstanding attempts, including slow DSH lookups.
+  async function initialize(job, api) {
+    const { owner, agentId, sessionId, origin, controller } = job
+    const attempt = ++job.attempt
+    let stage = 'manifest'
+    try {
+      const data = await api('manifest', undefined, controller.signal, Math.min(60000, 15000 * attempt))
+      if (job !== startup) return
+      if (data == null) throw new SyntaxError('Empty manifest')
+      if (current) {
+        // Only a matching grant keeps the old binding. Its old poll can expire
+        // during the manifest request, in which case attach the verified grant.
+        current.renew(api, data)
+      } else {
+        const candidate = job.candidate = new ClubBinding({ owner, agentId, sessionId,
+          ctx, api, defineTool, createUserMessage, onExpired: release })
+        candidate.origin = origin
+        // DSH's resolveAgent does not accept an AbortSignal. Closing the
+        // candidate prevents even a late resolution from installing tools.
+        const deadline = new Promise((_, reject) => {
+          job.timer = setTimeout(() => reject(new DOMException('DSH lookup timeout', 'TimeoutError')), 15000)
+          job.timer.unref?.()
+        })
+        try {
+          await Promise.race([candidate.refresh(data, next => { stage = next }), deadline])
+        } finally { clearTimeout(job.timer) }
+        if (job !== startup) return
+        current = candidate
+        job.candidate = undefined
+        current.start()
+      }
+      job.result = { version: current.manifest.version }
+      job.revoke = undefined
+    } catch (error) {
+      if (job !== startup) return
+      job.candidate?.close()
+      job.candidate = undefined
+      const reason = classify(error)
+      if (stage === 'register') job.registrationFailures++
+      const retry = !['invalid', 'unauthorized'].includes(reason) && job.registrationFailures < 6
+      job.result = { stage, reason, attempt, outcome: retry ? 'retrying' : 'failed', time: new Date().toISOString() }
+      if (retry) {
+        job.timer = setTimeout(() => initialize(job, api), Math.min(60000, 2000 * 2 ** (attempt - 1)))
+        job.timer.unref?.()
+      }
+    } finally {
+      job.notify?.()
+    }
+  }
+
+  // A manifest can take longer than a single local bridge request. Wait for
+  // progress in short, token-free subscriptions; never replay the grant.
+  async function observe(job, after = 0) {
+    if (!job.result || (job.result.outcome === 'retrying' && job.result.attempt === after)) {
+      await new Promise(resolve => {
+        job.notify?.()
+        const timeout = setTimeout(done, 12000)
+        job.notify = done
+        function done() {
+          clearTimeout(timeout)
+          job.notify = undefined
+          resolve()
+        }
+      })
+    }
+    if (job !== startup || (job.result?.version && !current)) return failure(409)
+    if (job.result?.version) return reply(job.result)
+    if (!job.id) return failure(503)
+    return reply(job.result ?? { outcome: 'pending' }, 202)
   }
 
   async function post(request) {
@@ -37,16 +129,35 @@ export function apply(ctx) {
       const { workspace } = await ctx.workspaceController.create({ path })
       return reply({ workspaceId: workspace.workspaceId })
     }
-    const { sessionId, accountId: owner, origin, grant } = packet
+    const { sessionId, accountId: owner, origin, grant, initId } = packet
     if (typeof sessionId !== 'string' || !sessionIdPattern.test(sessionId) ||
         typeof owner !== 'string' || !accountPattern.test(owner)) return failure(400)
-    const match = current && current.sessionId === sessionId && current.owner === owner && current.origin === origin
+    const matches = item => item && item.sessionId === sessionId && item.owner === owner && item.origin === origin
+    const match = matches(current)
+    const active = matches(startup) && startup.id === initId
+    for (const [id, item] of reserved) if (item.expires <= Date.now()) reserved.delete(id)
+    const unused = matches(reserved.get(initId))
+    if (packet.operation === 'network-status') {
+      // Reserve an ID without replacing a working binding. A delayed request
+      // cannot re-create an ID already revoked, consumed or superseded.
+      if (packet.start === true && initId === undefined) {
+        const id = randomUUID()
+        if (reserved.size >= 8) reserved.delete(reserved.keys().next().value)
+        reserved.set(id, { owner, sessionId, origin, expires: Date.now() + 120000 })
+        return reply({ initId: id })
+      }
+      if (unused) return reply({ outcome: 'missing' })
+      if (!initId || !active) return failure(409)
+      return observe(startup, packet.after)
+    }
     if (packet.operation === 'network-unbind') {
-      generation++
-      if (!match) return reply({ ok: true })
-      const binding = current
-      release(binding)
-      await binding.api('unbind', {}, AbortSignal.timeout(3000))
+      if (unused) reserved.delete(initId)
+      if (!active) return reply({ ok: true })
+      const revoke = startup.revoke
+      cancelStartup()
+      const api = match && current.api
+      if (match) release(current)
+      if (revoke || api) await (revoke || api)('unbind', {}, AbortSignal.timeout(3000))
       return reply({ ok: true })
     }
     if (packet.operation === 'network-diagnostics' && match) {
@@ -56,43 +167,24 @@ export function apply(ctx) {
     if (packet.operation !== 'network-grant' || grant?.owner !== owner || typeof grant.agentId !== 'string') {
       return failure(400)
     }
-    if (current && current.sessionId === sessionId && current.owner !== owner) return failure(409)
+    if (initId !== undefined && (typeof initId !== 'string' || !roomPattern.test(initId))) return failure(400)
+    if ([current, startup].some(b => b && b.sessionId === sessionId && b.owner !== owner)) return failure(409)
+    if (initId && active && grant.agentId === startup.agentId) return observe(startup)
+    // A legacy panel without IDs may renew only a legacy binding.
+    if (initId ? !unused : startup?.id || reserved.size) return failure(409)
     const api = transport(origin, grant.token)
-    const seq = ++generation
-    let identity
-    if (match && current.agentId === grant.agentId) {
-      // Preserve the pending queue on UI reload and refresh the authorization.
-      const active = current
-      identity = await api('manifest', undefined, request.signal)
-      if (seq !== generation || request.signal.aborted || identity.owner !== owner || identity.agentId !== active.agentId) {
-        return failure(409)
-      }
-      if (active === current) {
-        active.renew(api, identity)
-        return reply({ version: active.manifest.version })
-      }
-      // The prior token may have expired on a concurrent poll while the UI
-      // rotated its credentials. Reopen against the same agent and cursor.
+    // Reservations are ordered by creation. A late grant from a previous page
+    // must not invalidate a newer page between its reservation and first send.
+    for (const id of reserved.keys()) {
+      reserved.delete(id)
+      if (id === initId) break
     }
-    release(current)
-    const binding = new ClubBinding({ owner, agentId: grant.agentId, sessionId,
-      ctx, api, defineTool, createUserMessage, onExpired: release })
-    binding.origin = origin
-    try {
-      // A concurrent 401 may have closed the old binding while the new
-      // grant was being verified. Reuse that response, never the old grant.
-      await binding.refresh(identity)
-      if (generation !== seq || request.signal.aborted) {
-        binding.close()
-        return failure(409)
-      }
-      current = binding
-      binding.start()
-      return reply({ version: binding.manifest.version })
-    } catch {
-      binding.close()
-      return failure(503)
-    }
+    cancelStartup()
+    if (!match || current.agentId !== grant.agentId) release(current)
+    startup = { owner, sessionId, origin, agentId: grant.agentId, id: initId, attempt: 0,
+      revoke: api, controller: new AbortController(), registrationFailures: 0 }
+    void initialize(startup, api)
+    return observe(startup)
   }
 
   ctx.connection.fetch.register({
@@ -106,5 +198,5 @@ export function apply(ctx) {
   })
   ctx.on('session/event', (session, event) => current?.track(session, event))
   ctx.on('agent/disposed', ({ agent }) => current?.endOnce(agent.session))
-  ctx.effect(() => () => { generation++; release(current) }, 'Nexus Club connection')
+  ctx.effect(() => () => { reserved.clear(); cancelStartup(); release(current) }, 'Nexus Club connection')
 }

@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useLayoutEffect, useRef } = require('react');
     const panelId = 'dsh-nexus-club';
     const panelLabel = 'nexusclub';
-    const pluginVersion = "0.13.10";
+    const pluginVersion = "0.13.11";
     const defaultOrigin = 'https://47.82.182.133';
     const allowedOrigins = [defaultOrigin, 'https://47.82.182.133:8443'];
     const accountUrl = defaultOrigin + '/account?host=dsh';
@@ -179,6 +179,36 @@ window.__ModuleLoader__.load({
           return (storage ?? window.localStorage).getItem(bound.key);
         } catch {
           return null;
+        }
+      }
+
+      async function activateNetwork(bound, grant) {
+        const active = () => !bound.signal.aborted && bound.networkPending;
+        let attempt = 1, failed = false;
+        const progress = row => {
+          if (!active() || !['manifest', 'attach', 'register'].includes(row.stage) ||
+              !['retrying', 'failed'].includes(row.outcome) ||
+              !['timeout', 'invalid', 'unauthorized', 'busy', 'unavailable'].includes(row.reason) ||
+              !Number.isSafeInteger(row.attempt) || row.attempt < 1) return;
+          failed = row.outcome === 'failed';
+          attempt = row.attempt + 1;
+          publish(bound, { type: 'network-init', stage: row.stage, outcome: row.outcome,
+            reason: row.reason, attempt: row.attempt, time: new Date().toISOString() });
+        };
+        try {
+          const { version } = await networkClient(window, bound, 'network-grant', { grant }, progress);
+          if (!active()) return;
+          bound.networkReady = true;
+          publish(bound, { type: 'network-init', stage: 'register', outcome: 'ready',
+            attempt, time: new Date().toISOString() });
+          publish(bound, { type: 'network-ready', version });
+        } catch (error) {
+          if (!active()) return;
+          if (!failed) publish(bound, { type: 'network-init', stage: 'bridge', outcome: 'failed',
+            reason: error?.name === 'TimeoutError' ? 'timeout' : 'unavailable', attempt, time: new Date().toISOString() });
+          publish(bound, { type: 'network-error', code: 'unavailable' });
+        } finally {
+          bound.networkPending = false;
         }
       }
 
@@ -399,16 +429,14 @@ window.__ModuleLoader__.load({
 
         if (networkClient && binding.pageId && data.pageId === binding.pageId && binding.sessionId) {
           const bound = binding;
-          if (data.type === 'network-grant' && bound.networkPending) {
-            bound.networkPending = false;
+          if (data.type === 'network-grant' && bound.networkPending === true) {
             if (data.grant?.owner !== bound.accountId) {
+              bound.networkPending = false;
               publish(bound, { type: 'network-error', code: 'unavailable' });
               return;
             }
-            void networkClient(window, bound, 'network-grant', { grant: data.grant }).then(({ version }) => {
-              bound.networkReady = true;
-              publish(bound, { type: 'network-ready', version });
-            }).catch(() => publish(bound, { type: 'network-error', code: 'unavailable' }));
+            bound.networkPending = 'activating';
+            void activateNetwork(bound, data.grant);
             return;
           }
           if (data.type === 'network-unbind') {
@@ -492,7 +520,9 @@ window.__ModuleLoader__.load({
           body: JSON.stringify(payload),
           signal: requestSignal,
         });
-        if (!response.ok && !includeStatus) throw new Error(`Club context request failed (${response.status}).`);
+        if (!response.ok && !includeStatus) {
+          throw Object.assign(new Error(`Club context request failed (${response.status}).`), { status: response.status });
+        }
         return includeStatus ? { status: response.status, body: await response.json() } : response.json();
       };
     }
@@ -505,11 +535,65 @@ window.__ModuleLoader__.load({
       return workspaceId;
     }
 
-    function networkClient(window, binding, operation, extra = {}) {
+    async function networkClient(window, binding, operation, extra = {}, onProgress) {
       const { accountId, sessionId, origin } = binding
-      const signal = operation === 'network-unbind' ? AbortSignal.timeout(4000)
-        : AbortSignal.any([binding.signal, AbortSignal.timeout(20000)])
-      return clubHostPost(window)({ ...extra, operation, accountId, sessionId, origin }, signal)
+      const post = clubHostPost(window)
+      const send = (op, args) => post({ ...args, operation: op, accountId, sessionId, origin },
+        op === 'network-unbind' ? AbortSignal.timeout(4000)
+          : AbortSignal.any([binding.signal, AbortSignal.timeout(20000)]))
+      if (operation === 'network-unbind') {
+        const initId = binding.initialization?.id
+        binding.initialization = undefined
+        return initId ? send(operation, { initId }) : { ok: true }
+      }
+      if (operation !== 'network-grant') return send(operation, extra)
+
+      const attempt = binding.initialization = {}
+      let after = 0, submit = false, submitted = 0, missed = 0
+      while (true) {
+        binding.signal.throwIfAborted()
+        if (attempt !== binding.initialization) throw new Error('Club binding cancelled')
+        const initId = attempt.id
+        let result
+        try {
+          if (!initId) {
+            result = await send('network-status', { start: true })
+          } else if (submit) {
+            submit = false
+            submitted++
+            result = await send(operation, { ...extra, initId })
+          } else {
+            result = await send('network-status', { initId, after })
+          }
+          missed = 0
+        } catch (error) {
+          // First check whether the host ever received this grant.
+          if (binding.signal.aborted || error?.status < 500 || ++missed > 2) throw error
+          await new Promise(resolve => setTimeout(resolve, 500 * missed))
+          continue
+        }
+        if (!initId) {
+          if (typeof result.initId !== 'string' || !result.initId) throw new Error('Invalid initialization ID')
+          attempt.id = result.initId
+          submit = true
+          continue
+        }
+        if (result.outcome === 'missing' && submitted < 2) {
+          submit = true
+          continue
+        }
+        if (result.version) return result
+        if (result.outcome === 'failed') {
+          onProgress?.(result)
+          throw new Error('Club initialization failed')
+        }
+        if (result.outcome === 'retrying' && result.attempt > after) {
+          onProgress?.(result)
+          after = result.attempt
+        } else if (!['pending', 'retrying'].includes(result.outcome)) {
+          throw new Error('Invalid initialization status')
+        }
+      }
     }
 
     function ClubIcon({ size = 16 } = {}) {

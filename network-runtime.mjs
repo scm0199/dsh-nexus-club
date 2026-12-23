@@ -19,12 +19,12 @@ export function transport(origin, token, request = globalThis.fetch) {
   if (!origins.has(origin) || typeof token !== 'string' || !/^[\w.-]{16,4096}$/.test(token)) {
     throw Error('Invalid Nexus endpoint or credential')
   }
-  return async (route, body, signal) => {
+  return async (route, body, signal, timeout = 15000) => {
     const response = await request(origin + '/account/nexus/' + route, {
       method: body === undefined ? 'GET' : 'POST',
       headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
       redirect: 'error', cache: 'no-store', credentials: 'omit',
     })
     if (!response.ok) {
@@ -113,9 +113,13 @@ export class NoticeQueue {
 function checkedManifest(data, owner, agentId) {
   if (data?.owner !== owner || data.agentId !== agentId || !data.version ||
       !Array.isArray(data.protocols) || data.protocols.length < 4 ||
-      !data.protocols.every(p => typeof p.name === 'string' && typeof p.text === 'string' && p.text.trim()) ||
+      !data.protocols.every(p => typeof p?.name === 'string' && typeof p.text === 'string' && p.text.trim()) ||
       !Array.isArray(data.tools) || !data.tools.length ||
-      new Set(data.tools.map(t => t.name)).size !== data.tools.length) throw Error('Invalid Nexus manifest')
+      !data.tools.every(t => /^nexus_[a-z_]+$/.test(t?.name) && t.inputSchema?.properties &&
+        Array.isArray(t.inputSchema.required)) ||
+      new Set(data.tools.map(t => t.name)).size !== data.tools.length) {
+    throw Object.assign(Error('Invalid Nexus manifest'), { code: 'invalid_manifest' })
+  }
   return data
 }
 
@@ -530,14 +534,15 @@ export class ClubBinding {
       this.once.delete(session)
     }
   }
-  async refresh(prefetched) {
+  async refresh(prefetched, progress) {
     // Cold start must have a verified protocol before the inbox can run.
     const data = checkedManifest(prefetched ?? await this.call('manifest'), this.owner, this.agentId)
     this.controller.signal.throwIfAborted()
     if (!this.manifest) this.manifest = data
     else this.nextManifest = data
     this.lastManifest = Date.now()
-    await this.attach()
+    progress?.('attach')
+    await this.attach(progress)
   }
   renew(api, data) {
     this.controller.signal.throwIfAborted()
@@ -598,7 +603,7 @@ export class ClubBinding {
     this.lastManifest = Date.now()
     this.refreshDelay = 0
   }
-  async attach() {
+  async attach(progress) {
     let agent = this.ctx.agents.get(this.sessionId)
     if (!agent) agent = (await this.ctx.sessionController?.agents?.resolveAgent(this.sessionId))?.agent
     this.controller.signal.throwIfAborted()
@@ -607,6 +612,7 @@ export class ClubBinding {
       this.disposeTools?.()
       this.disposeTools = undefined
       this.agent = agent
+      progress?.('register')
       this.disposeTools = registerScope(this, agent, this.defineTool, false)
     }
     this.installPending(agent)
