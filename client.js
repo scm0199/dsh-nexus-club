@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useLayoutEffect, useRef } = require('react');
     const panelId = 'dsh-nexus-club';
     const panelLabel = 'nexusclub';
-    const pluginVersion = "0.13.11";
+    const pluginVersion = "0.13.12";
     const defaultOrigin = 'https://47.82.182.133';
     const allowedOrigins = [defaultOrigin, 'https://47.82.182.133:8443'];
     const accountUrl = defaultOrigin + '/account?host=dsh';
@@ -60,14 +60,40 @@ window.__ModuleLoader__.load({
     function projectTimeline(publish, network = false) {
       let pendingReply;
       let privateReply = !network;
+      let notice;
+      const replySlots = new Map();
       return (event, live = false) => {
         const { type, data, seq, time, surfaceOp } = event;
         if (type === 'turn/start') {
           pendingReply = undefined;
           privateReply = !network;
+          notice = network ? { turn: data.turn } : undefined;
         }
-        if (type === 'user/message' && data.source?.kind === 'user') privateReply = true;
-        if (type === 'user/message' && data.source?.kind === 'nexus-network') privateReply = false;
+        if (type === 'user/message' && data.source?.kind === 'user') {
+          privateReply = true;
+          notice = undefined;
+        }
+        if (type === 'user/message' && data.source?.kind === 'nexus-network') {
+          privateReply = false;
+          pendingReply = undefined;
+          if (notice && (data.turn == null || data.turn === notice.turn)) notice.active = true;
+        }
+        // A notification's ordinary assistant text and tool arguments are never
+        // personal messages. Project only successful, explicitly addressed replies.
+        if (notice?.active && data.turn === notice.turn && (surfaceOp == null || surfaceOp === 'append')) {
+          if (type === 'tool/call' && data.name === 'club_reply_owner' && data.callId) {
+            notice.callId = data.callId;
+          }
+          if (type === 'tool/result' && notice.callId && data.message?.toolCallId === notice.callId) {
+            notice.callId = undefined;
+            const meta = data.meta;
+            if (!data.message.isError && meta?.kind === 'nexus-owner-reply' &&
+                isUuid(meta.conversationId) && isUuid(meta.sourceId) &&
+                typeof meta.text === 'string' && meta.text.trim() && meta.text.length <= textPartSize) {
+              notice.reply = meta;
+            }
+          }
+        }
         if (type === 'assistant/message' && privateReply) {
           const text = textOf(data.message?.content);
           pendingReply = !data.interrupted && text.trim() ? { turn: data.turn, text } : undefined;
@@ -76,11 +102,19 @@ window.__ModuleLoader__.load({
 
         let author;
         let text;
+        let replyKey;
         if (type === 'user/message' && data.source?.kind === 'user'
             && (surfaceOp === 'append' || surfaceOp === undefined)) {
           author = 'human';
           text = textOf(data.content);
         } else if (type === 'turn/end') {
+          if (notice?.reply && notice.turn === data.turn && data.reason?.kind === 'completed') {
+            const reply = notice.reply;
+            replyKey = reply.conversationId + ':' + reply.sourceId;
+            author = 'agent';
+            text = reply.text;
+          }
+          notice = undefined;
           if (pendingReply?.turn === data.turn && ['completed', 'max-tokens'].includes(data.reason?.kind)) {
             author = 'agent';
             text = pendingReply.text;
@@ -94,6 +128,17 @@ window.__ModuleLoader__.load({
         if (!author || !text?.trim() || !Number.isSafeInteger(seq)) return;
         const createdAt = new Date(time);
         if (Number.isNaN(createdAt.valueOf())) return;
+        // A persisted notice can be redelivered after a failed ACK. Keep one
+        // Club row per source, even if the Agent corrected its wording on retry.
+        if (replyKey) {
+          const slot = replySlots.get(replyKey);
+          if (slot && seq <= slot.latest) return;
+          const first = slot?.first ?? seq;
+          replySlots.set(replyKey, { first, latest: seq });
+          publish({ type: 'host-entry', seq: first, author, created_at: createdAt.toISOString(),
+            ownerReply: true, part: 0, last: true, text });
+          return;
+        }
         for (let offset = 0; offset < text.length; offset += textPartSize) {
           publish({
             type: 'host-entry', seq, author, created_at: createdAt.toISOString(),
@@ -245,11 +290,12 @@ window.__ModuleLoader__.load({
           bound.signal.throwIfAborted();
           const address = { kind: 'session', sessionId: bound.sessionId };
           operation = 'follow Session';
-          const consume = projectTimeline(payload => publish(bound, payload), Boolean(networkClient));
+          let consume;
           for await (const packet of session.follow({ address, maxMessages: historyPageSize }, bound.signal)) {
             if (packet.type === 'snapshot') {
               operation = 'restore Session';
               publish(bound, { type: 'host-reset' });
+              consume = projectTimeline(payload => publish(bound, payload), Boolean(networkClient));
               await restoreHistory(session, address, packet, bound.signal, consume);
               bound.signal.throwIfAborted();
               bound.state = 'connected';
