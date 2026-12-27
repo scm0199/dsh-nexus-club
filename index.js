@@ -129,7 +129,7 @@ export function apply(ctx) {
       const { workspace } = await ctx.workspaceController.create({ path })
       return reply({ workspaceId: workspace.workspaceId })
     }
-    const { sessionId, accountId: owner, origin, grant, initId } = packet
+    const { sessionId, accountId: owner, origin, grant, initId, openedAt } = packet
     if (typeof sessionId !== 'string' || !sessionIdPattern.test(sessionId) ||
         typeof owner !== 'string' || !accountPattern.test(owner)) return failure(400)
     const matches = item => item && item.sessionId === sessionId && item.owner === owner && item.origin === origin
@@ -152,7 +152,11 @@ export function apply(ctx) {
     }
     if (packet.operation === 'network-unbind') {
       if (unused) reserved.delete(initId)
-      if (!active) return reply({ ok: true })
+      // A reloaded panel can log out before its replacement grant arrives.
+      // An old panel must never detach a later login in the same Session.
+      const newerPanel = (initId === undefined || unused) && matches(startup) &&
+        Number.isFinite(openedAt) && openedAt > startup.openedAt
+      if (!active && !newerPanel) return reply({ ok: true })
       const revoke = startup.revoke
       cancelStartup()
       const api = match && current.api
@@ -181,7 +185,7 @@ export function apply(ctx) {
     }
     cancelStartup()
     if (!match || current.agentId !== grant.agentId) release(current)
-    startup = { owner, sessionId, origin, agentId: grant.agentId, id: initId, attempt: 0,
+    startup = { owner, sessionId, origin, agentId: grant.agentId, id: initId, openedAt, attempt: 0,
       revoke: api, controller: new AbortController(), registrationFailures: 0 }
     void initialize(startup, api)
     return observe(startup)

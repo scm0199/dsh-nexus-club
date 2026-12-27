@@ -3,6 +3,15 @@
 function parameter({ type, description, enum: choices, items }) {
   // DSH accepts a subset of JSON Schema. Network validates the original
   // schema (including closed object keys and non-empty text) on every call.
+  // The DSH parameter DSL represents nullable types as oneOf. Optional
+  // fields must still be omittable; passing null is a separate choice.
+  if (Array.isArray(type)) {
+    return {
+      oneOf: type.map(t => t === 'null' ? { type: t }
+        : parameter({ type: t, enum: choices?.filter(value => value !== null), items })),
+      ...(description && { description }),
+    }
+  }
   return {
     type,
     ...(description && { description }),

@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useLayoutEffect, useRef } = require('react');
     const panelId = 'dsh-nexus-club';
     const panelLabel = 'nexusclub';
-    const pluginVersion = "0.13.15";
+    const pluginVersion = "0.13.16";
     const defaultOrigin = 'https://47.82.182.133';
     const allowedOrigins = [defaultOrigin, 'https://47.82.182.133:8443'];
     const accountUrl = defaultOrigin + '/account?host=dsh';
@@ -67,7 +67,7 @@ window.__ModuleLoader__.load({
         if (type === 'turn/start') {
           pendingReply = undefined;
           privateReply = !network;
-          notice = network ? { turn: data.turn } : undefined;
+          notice = network ? { turn: data.turn, calls: new Set() } : undefined;
         }
         if (type === 'user/message' && data.source?.kind === 'user') {
           privateReply = true;
@@ -82,10 +82,9 @@ window.__ModuleLoader__.load({
         // personal messages. Project only successful, explicitly addressed replies.
         if (notice?.active && data.turn === notice.turn && (surfaceOp == null || surfaceOp === 'append')) {
           if (type === 'tool/call' && data.name === 'club_reply_owner' && data.callId) {
-            notice.callId = data.callId;
+            notice.calls.add(data.callId);
           }
-          if (type === 'tool/result' && notice.callId && data.message?.toolCallId === notice.callId) {
-            notice.callId = undefined;
+          if (type === 'tool/result' && notice.calls.delete(data.message?.toolCallId)) {
             const meta = data.meta;
             if (!data.message.isError && meta?.kind === 'nexus-owner-reply' &&
                 isUuid(meta.conversationId) && isUuid(meta.sourceId) &&
@@ -456,6 +455,8 @@ window.__ModuleLoader__.load({
           binding?.controller.abort();
           const controller = new AbortController();
           binding = {
+            // Use the panel's clock, never a timestamp supplied by the embedded page.
+            openedAt: performance.timeOrigin + performance.now(),
             source, origin, controller, signal: controller.signal, pending: new Set(), contextReads: new Map(),
             collaborationRequests: new Set(), diagnostics: [],
             accountId: data.accountId, channelId: window.crypto.randomUUID(), pageId: data.pageId,
@@ -473,9 +474,9 @@ window.__ModuleLoader__.load({
         if (!binding || binding.origin !== origin || binding.source !== source
             || binding.accountId !== data.accountId || binding.channelId !== data.channelId) return;
 
-        if (networkClient && binding.pageId && data.pageId === binding.pageId && binding.sessionId) {
+        if (networkClient && binding.pageId && data.pageId === binding.pageId) {
           const bound = binding;
-          if (data.type === 'network-grant' && bound.networkPending === true) {
+          if (data.type === 'network-grant' && bound.sessionId && bound.networkPending === true) {
             if (data.grant?.owner !== bound.accountId) {
               bound.networkPending = false;
               publish(bound, { type: 'network-error', code: 'unavailable' });
@@ -488,7 +489,12 @@ window.__ModuleLoader__.load({
           if (data.type === 'network-unbind') {
             bound.networkReady = false;
             bound.networkPending = false;
-            void networkClient(window, bound, 'network-unbind').catch(() => {});
+            // The previous worker may still be running while ensureSession is pending.
+            const sessionId = bound.sessionId ?? savedBookmark(bound);
+            if (sessionPattern.test(sessionId)) {
+              bound.sessionId = sessionId;
+              void networkClient(window, bound, 'network-unbind').catch(() => {});
+            }
             return;
           }
         }
@@ -590,7 +596,7 @@ window.__ModuleLoader__.load({
       if (operation === 'network-unbind') {
         const initId = binding.initialization?.id
         binding.initialization = undefined
-        return initId ? send(operation, { initId }) : { ok: true }
+        return send(operation, { initId, openedAt: binding.openedAt })
       }
       if (operation !== 'network-grant') return send(operation, extra)
 
@@ -607,7 +613,7 @@ window.__ModuleLoader__.load({
           } else if (submit) {
             submit = false
             submitted++
-            result = await send(operation, { ...extra, initId })
+            result = await send(operation, { ...extra, initId, openedAt: binding.openedAt })
           } else {
             result = await send('network-status', { initId, after })
           }

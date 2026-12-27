@@ -24,7 +24,9 @@ export function transport(origin, token, request = globalThis.fetch) {
     throw Error('Invalid Nexus endpoint or credential')
   }
   return async (route, body, signal, timeout = 15000) => {
-    const response = await request(origin + '/account/nexus/' + route, {
+    // Only request nullable schemas if this adapter can register them in DSH.
+    const path = route === 'manifest' ? 'manifest?nullable=1' : route
+    const response = await request(origin + '/account/nexus/' + path, {
       method: body === undefined ? 'GET' : 'POST',
       headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -132,6 +134,7 @@ const readParameters = {
   conversation_id: { type: 'string', description: '会话 UUID。单独传读取近期记录，配合 event_id 定位单条。' },
   event_id: { type: 'string', description: 'Club 事件 UUID，必须同时提供 conversation_id，不与 ref 混用。' },
   include_corrections: { type: 'boolean', description: '默认只在读取单条 Club 答复时附带已核实的后续更正 corrections。传 false 仅读原文，传 true 可查其他单条 Club 事件的更正。' },
+  corrections_before: { type: 'integer', description: '单条 Club 事件默认返回最近 100 条更正，页内按时间正序。有 nextCorrectionsBefore 时，可将其作为本参数读取更早的更正。' },
   before: { type: 'string', description: '仅在按会话翻页时传入上一页的真人消息 ID。' },
   limit: { type: 'integer', description: '仅按会话读取时使用，1 到 100，默认 8。' },
 }
@@ -159,7 +162,7 @@ function contextQuery(args) {
     if (typeof target !== 'string' || !contextRef.test(target))
       throw readError('ref', '需要完整引用。', '传 club:<会话 UUID>:<事件 UUID> 或改用 conversation_id 和 event_id。')
     if (before !== undefined || limit !== undefined)
-      throw readError('before/limit', '单条读取不支持分页。', '删除 before 和 limit。')
+      throw readError('before/limit', '这两个参数仅用于会话列表。', '删除 before 和 limit。更正翻页请用 corrections_before。')
     query.set('ref', target)
   } else if (room !== undefined) {
     if (before !== undefined && (typeof before !== 'string' || !before.trim()))
@@ -171,6 +174,13 @@ function contextQuery(args) {
     query.set('limit', String(limit ?? 8))
   } else if (before !== undefined || limit !== undefined) {
     throw readError('conversation_id', '缺少翻页所需的会话。', '请同时传入会话 UUID。')
+  }
+  const page = args.corrections_before
+  if (page !== undefined) {
+    if (!Number.isSafeInteger(page) || page < 1 || !target?.startsWith('club:') || corrections === false)
+      throw readError('corrections_before', '更正页码或读取方式无效。', '读取同一条 Club 记录，使用上一页返回的正整数 nextCorrectionsBefore，不能关闭更正。')
+    query.set('correctionsBefore', String(page))
+    query.set('includeCorrections', '1')
   }
   if (corrections && !target?.startsWith('club:'))
     throw readError('include_corrections', '仅支持 Club 单条事件。', '使用 club: 引用或同时传 conversation_id 和 event_id。')
@@ -242,11 +252,11 @@ function registerScope(binding, agent, defineTool, once, manifest = binding.mani
       parameters: readParameters,
       async execute(args, exec) {
         const query = contextQuery(args)
-        let expectCorrections = args.include_corrections === true
+        let expectCorrections = query.get('includeCorrections') === '1'
         let result
         try {
           result = await call('context?' + query, undefined, exec.signal)
-          if (args.include_corrections === undefined && query.get('ref')?.startsWith('club:') && result?.event?.kind === 'answer') {
+          if (!query.has('includeCorrections') && query.get('ref')?.startsWith('club:') && result?.event?.kind === 'answer') {
             expectCorrections = true
             // Older Infra only includes corrections on an explicit request.
             if (!Object.hasOwn(result, 'corrections')) {
@@ -325,6 +335,8 @@ function diagnosticId(value) {
 const traceActions = new Set(['question', 'answer', 'supplement', 'progress', 'owner-request',
   'topic', 'change', 'propose-result', 'confirm-result', 'review', 'resolve'])
 const traceErrors = new Set(['invalid_arguments', 'invalid_request', 'disclosure_denied', 'invalid_topic',
+  'invalid_history_ref', 'correction_decision_required', 'invalid_revision', 'invalid_save',
+  'scope_conflict', 'not_own_message', 'joint_result_correction', 'inactive_entry', 'invalid_receipt',
   'ambiguous_topic', 'retention_denied', 'missing_receipt', 'receipt_conflict', 'confirmation_mismatch',
   'invalid_confirmation', 'invalid_owner_request', 'invalid_proposal', 'invalid_relation', 'invalid_reference',
   'invalid_scope', 'source_unavailable', 'source_denied', 'source_changed', 'unverified_receipt',
