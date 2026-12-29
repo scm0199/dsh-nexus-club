@@ -287,7 +287,7 @@ function registerScope(binding, agent, defineTool, once, manifest = binding.mani
     })
     if (!once) register({
       name: 'club_reply_owner',
-      description: 'Send the owner a concise private answer to their request in Club. Use once after checking this incoming result. Do not include internal logs or relay instructions.',
+      description: 'If the owner needs an update, send one concise private answer in Club. An unrelated tool failure does not block a verified answer. Do not include internal logs or relay instructions.',
       parameters: { text: { type: 'string', required: true } },
       output: {
         ...output,
@@ -303,10 +303,8 @@ function registerScope(binding, agent, defineTool, once, manifest = binding.mani
           throw Error('Private reply unavailable outside this notification')
         }
         exec.signal.throwIfAborted()
-        if (pending.trace.unmatchedFailure ||
-            [...pending.trace.failed.keys()].some(key => !key.startsWith('club_reply_owner:'))) {
-          throw Error('Resolve failed Network calls before replying privately')
-        }
+        // The owner reply is local to DSH. Outstanding Network calls still
+        // prevent an ACK but do not revoke this notification's reply channel.
         if (typeof text !== 'string' || !text.trim() || text.length > 4000) throw Error('Use 1–4000 characters')
         return pending.replyTo
       },
@@ -532,6 +530,7 @@ class NotificationTrace {
     row.durationMs = Math.max(0, Date.now() - start)
     this.settle(call, message.isError || call.invalidBatch)
     if (message.isError || call.invalidBatch || call.failedCount) return
+    if (row.name === 'club_reply_owner') this.ownerReplied = true
     if (call.reviewRef) this.reviewedRefs.add(call.reviewRef)
     if (call.skipReason) {
       row.outcome = 'skipped'
@@ -808,13 +807,17 @@ export class ClubBinding {
       if (!pending.entered || pending.turn == null || pending.reason !== 'completed') {
         throw Error('Incomplete Network turn')
       }
+      // Persist a successful private reply even when a different tool needs
+      // retrying. The reply does not settle that tool or consume the notice.
+      if (!pending.trace.incomplete || pending.trace.ownerReplied) {
+        action = 'flush-failed'
+        if (!await this.ctx.sessions.flush(agent.session)) throw Error('Network turn not persisted')
+        this.controller.signal.throwIfAborted()
+      }
       if (pending.trace.incomplete) {
         action = 'tool-failed'
         throw Error('Incomplete Network tool result')
       }
-      action = 'flush-failed'
-      if (!await this.ctx.sessions.flush(agent.session)) throw Error('Network turn not persisted')
-      this.controller.signal.throwIfAborted()
       success = true
       for (const item of group.events) pending.trace.reviewedRefs.delete(item.ref)
       return pending.trace.reviewedRefs

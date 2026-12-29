@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useLayoutEffect, useRef } = require('react');
     const panelId = 'dsh-nexus-club';
     const panelLabel = 'nexusclub';
-    const pluginVersion = "0.13.16";
+    const pluginVersion = "0.13.17";
     const defaultOrigin = 'https://47.82.182.133';
     const allowedOrigins = [defaultOrigin, 'https://47.82.182.133:8443'];
     const accountUrl = defaultOrigin + '/account?host=dsh';
@@ -61,7 +61,7 @@ window.__ModuleLoader__.load({
       let pendingReply;
       let privateReply = !network;
       let notice;
-      const replySlots = new Map();
+      const shownReplies = new Set();
       return (event, live = false) => {
         const { type, data, seq, time, surfaceOp } = event;
         if (type === 'turn/start') {
@@ -89,7 +89,7 @@ window.__ModuleLoader__.load({
             if (!data.message.isError && meta?.kind === 'nexus-owner-reply' &&
                 isUuid(meta.conversationId) && isUuid(meta.sourceId) &&
                 typeof meta.text === 'string' && meta.text.trim() && meta.text.length <= textPartSize) {
-              notice.reply = meta;
+              notice.reply ??= meta;
             }
           }
         }
@@ -127,14 +127,12 @@ window.__ModuleLoader__.load({
         if (!author || !text?.trim() || !Number.isSafeInteger(seq)) return;
         const createdAt = new Date(time);
         if (Number.isNaN(createdAt.valueOf())) return;
-        // A persisted notice can be redelivered after a failed ACK. Keep one
-        // Club row per source, even if the Agent corrected its wording on retry.
+        // Match live delivery and history replay. Retrying a different operation
+        // or the ACK must not republish or replace an already delivered answer.
         if (replyKey) {
-          const slot = replySlots.get(replyKey);
-          if (slot && seq <= slot.latest) return;
-          const first = slot?.first ?? seq;
-          replySlots.set(replyKey, { first, latest: seq });
-          publish({ type: 'host-entry', seq: first, author, created_at: createdAt.toISOString(),
+          if (shownReplies.has(replyKey)) return;
+          shownReplies.add(replyKey);
+          publish({ type: 'host-entry', seq, author, created_at: createdAt.toISOString(),
             ownerReply: true, part: 0, last: true, text });
           return;
         }
