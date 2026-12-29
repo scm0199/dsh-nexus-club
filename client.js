@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useLayoutEffect, useRef } = require('react');
     const panelId = 'dsh-nexus-club';
     const panelLabel = 'nexusclub';
-    const pluginVersion = "0.13.17";
+    const pluginVersion = "0.13.18";
     const defaultOrigin = 'https://47.82.182.133';
     const allowedOrigins = [defaultOrigin, 'https://47.82.182.133:8443'];
     const accountUrl = defaultOrigin + '/account?host=dsh';
@@ -87,7 +87,8 @@ window.__ModuleLoader__.load({
           if (type === 'tool/result' && notice.calls.delete(data.message?.toolCallId)) {
             const meta = data.meta;
             if (!data.message.isError && meta?.kind === 'nexus-owner-reply' &&
-                isUuid(meta.conversationId) && isUuid(meta.sourceId) &&
+                (isUuid(meta.conversationId) || (meta.handoff === true && meta.conversationId === '')) &&
+                isUuid(meta.sourceId) &&
                 typeof meta.text === 'string' && meta.text.trim() && meta.text.length <= textPartSize) {
               notice.reply ??= meta;
             }
