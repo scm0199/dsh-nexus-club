@@ -15,6 +15,18 @@
       },
       "versions": [
         {
+          "version": "0.13.19",
+          "publishTimestamp": 1798616411,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/scm0199/dsh-nexus-club",
+            "commit": "6a3ae160f978455f7b3012f88f4ce50e7e20e34b"
+          },
+          "engines": {
+            "dsh": ">=0.3.0-rc.1 <0.4.0"
+          }
+        },
+        {
           "version": "0.13.18",
           "publishTimestamp": 1798561979,
           "source": {
