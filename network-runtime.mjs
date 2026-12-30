@@ -70,6 +70,13 @@ export function transport(origin, token, request = globalThis.fetch) {
     if (!response.ok) {
       const error = Error('Network request denied')
       error.status = response.status
+      // Infra can reject a tool before dispatch. Keep the HTTP failure and
+      // extract only a reviewed reason, never the error message or arguments.
+      if ((route === 'call' || route.startsWith('context?')) && [400, 403].includes(response.status) &&
+          response.headers?.get('content-type')?.startsWith('application/json')) {
+        const body = await response.json().catch(() => null)
+        if (body?.ok === false && traceErrors.has(body.error?.code)) error.toolCode = body.error.code
+      }
       throw error
     }
     return response.json()
@@ -275,7 +282,8 @@ function registerScope(binding, agent, defineTool, once, manifest = binding.mani
           if (invocation) trace.result(invocation, result)
           return result
         } catch (error) {
-          if (invocation) invocation.row.reason = signal.aborted ? 'cancelled' : 'service_unavailable'
+          if (invocation) invocation.row.reason = signal.aborted ? 'cancelled'
+            : traceErrors.has(error?.toolCode) ? error.toolCode : 'service_unavailable'
           throw error
         }
       },
@@ -286,6 +294,8 @@ function registerScope(binding, agent, defineTool, once, manifest = binding.mani
       parameters: readParameters,
       async execute(args, exec) {
         const query = contextQuery(args)
+        const trace = !once && binding.agent === agent && binding.pending?.trace
+        const row = trace && trace.calls.get(exec.callId)?.row
         let expectCorrections = query.get('includeCorrections') === '1'
         let result
         try {
@@ -299,6 +309,7 @@ function registerScope(binding, agent, defineTool, once, manifest = binding.mani
             }
           }
         } catch (error) {
+          if (row?.name === 'club_read_conversation' && traceErrors.has(error?.toolCode)) row.reason = error.toolCode
           exec.signal.throwIfAborted()
           if (error?.status === 400)
             throw readError('arguments', '请求格式或引用无效。', '核对返回的完整 ref、会话 ID 和分页参数。')
@@ -321,7 +332,7 @@ function registerScope(binding, agent, defineTool, once, manifest = binding.mani
     })
     if (!once) register({
       name: 'club_reply_owner',
-      description: 'If the owner needs an update, send one concise private answer in Club. An unrelated tool failure does not block a verified answer. Do not include internal logs or relay instructions.',
+      description: 'If the owner needs an update, send one concise private answer in Club (1–4000 characters). To correct it for this notice, call again with the full revised answer. Do not repeat an accepted answer. If this optional reply fails, decide whether to retry it. An unrelated tool failure does not block a verified answer. Do not include internal logs or relay instructions.',
       parameters: { text: { type: 'string', required: true } },
       output: {
         ...output,
@@ -366,15 +377,25 @@ function diagnosticId(value) {
 
 const traceActions = new Set(['question', 'answer', 'supplement', 'progress', 'owner-request',
   'topic', 'change', 'propose-result', 'confirm-result', 'review', 'resolve'])
-const traceErrors = new Set(['invalid_arguments', 'invalid_request', 'disclosure_denied', 'invalid_topic',
-  'invalid_history_ref', 'correction_decision_required', 'invalid_revision', 'invalid_save',
-  'scope_conflict', 'not_own_message', 'joint_result_correction', 'inactive_entry', 'invalid_receipt',
-  'ambiguous_topic', 'retention_denied', 'missing_receipt', 'receipt_conflict', 'confirmation_mismatch',
-  'invalid_confirmation', 'invalid_owner_request', 'invalid_proposal', 'invalid_relation', 'invalid_reference',
-  'invalid_scope', 'source_unavailable', 'source_denied', 'source_changed', 'unverified_receipt',
-  'unsupported_capability', 'operation_failed', 'invalid_review', 'invalid_initiative', 'invalid_owner_source',
-  'stale_owner_source', 'both_owners_required', 'human_evidence_required',
-  'stale_selection', 'stale_result', 'stale_version', 'stale_revision', 'existing_result'])
+// Club and the standalone launcher filter independently. Keep only reviewed
+// codes. The cross-layer runtime test checks coverage against Python ToolError.
+const traceErrors = new Set([
+  'agent_unavailable', 'ambiguous_topic', 'both_owners_required', 'confirmation_mismatch',
+  'confirmation_unshared', 'correction_decision_required', 'different_matters', 'different_relation',
+  'digest_mismatch', 'disclosure_denied', 'existing_result', 'fragment_missing', 'human_evidence_required',
+  'inactive_entry', 'invalid_annotation', 'invalid_arguments', 'invalid_attestation', 'invalid_binding',
+  'invalid_confirmation', 'invalid_context_query', 'invalid_decision', 'invalid_history_ref',
+  'invalid_initiative', 'invalid_node', 'invalid_observation', 'invalid_owner_request', 'invalid_owner_source',
+  'invalid_peer', 'invalid_proposal', 'invalid_receipt', 'invalid_reference', 'invalid_relation',
+  'invalid_request', 'invalid_review', 'invalid_revision', 'invalid_save', 'invalid_scope', 'invalid_snapshot',
+  'invalid_source', 'invalid_topic', 'joint_result_correction', 'missing_previous', 'missing_reason',
+  'missing_receipt', 'not_authorized', 'not_bound', 'not_own_message', 'operation_failed',
+  'owner_approval_required', 'private_confirmation', 'proposal_required', 'receipt_conflict',
+  'retention_denied', 'scope_conflict', 'service_unavailable', 'source_changed', 'source_denied',
+  'source_unavailable', 'stage_required', 'stale_owner_source', 'stale_result', 'stale_revision',
+  'stale_selection', 'stale_version', 'two_owners_required', 'unknown_author', 'unknown_plan', 'unknown_tool',
+  'unsafe_path', 'unsafe_protocol', 'unsupported_capability', 'unverified_receipt',
+])
 const reviewDecisions = new Set(['aligned', 'insufficient', 'disputed', 'waiting', 'declined', 'no-action'])
 const topicChecks = new Set(['skip', 'create', 'update'])
 const usageKeys = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']
@@ -513,6 +534,9 @@ class NotificationTrace {
     const operation = call.foreign ? 'foreign' : row.name + ':' + (row.action ?? '')
     const key = operation + ':' + (source ?? '')
     if (error) {
+      // The Agent sees the error and may retry. Keep the failed tool in the
+      // trace, but never make a private reply a prerequisite for inbox ACK.
+      if (row.name === 'club_reply_owner') return
       if (call.receipts?.length && call.receipts.every(Boolean)) {
         for (const id of call.receipts) this.failed.set(operation + ':' + id, { reason: row.reason })
         return

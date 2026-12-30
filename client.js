@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useLayoutEffect, useRef } = require('react');
     const panelId = 'dsh-nexus-club';
     const panelLabel = 'nexusclub';
-    const pluginVersion = "0.13.20";
+    const pluginVersion = "0.13.21";
     const defaultOrigin = 'https://47.82.182.133';
     const allowedOrigins = [defaultOrigin, 'https://47.82.182.133:8443'];
     const accountUrl = defaultOrigin + '/account?host=dsh';
@@ -20,6 +20,15 @@ window.__ModuleLoader__.load({
     const historyPageSize = 100;
     const historyPageLimit = 10;
     const diagnosticLimit = 96;
+    // Issued by the DSH adapter, never by Club. Keep ordering across iframe
+    // mounts, even when the host clock has not advanced between two hellos.
+    let lastPanelGeneration = 0;
+    function nextPanelGeneration() {
+      const tick = Math.floor((performance.timeOrigin + performance.now()) * 1000);
+      lastPanelGeneration = Math.max(lastPanelGeneration + 1, tick);
+      return lastPanelGeneration;
+    }
+
     const maxDiagnosticFileBytes = 16 * 1024 * 1024;
     const diagnosticFileName = new RegExp(
       `^nexus-club-log-(${uuid}|personal-(?:alice|bob))-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z\\.json$`,
@@ -61,13 +70,13 @@ window.__ModuleLoader__.load({
       let pendingReply;
       let privateReply = !network;
       let notice;
-      const shownReplies = new Set();
+      const shownReplies = new Map();
       return (event, live = false) => {
         const { type, data, seq, time, surfaceOp } = event;
         if (type === 'turn/start') {
           pendingReply = undefined;
           privateReply = !network;
-          notice = network ? { turn: data.turn, calls: new Set() } : undefined;
+          notice = network ? { turn: data.turn, calls: new Map(), order: 0, accepted: 0 } : undefined;
         }
         if (type === 'user/message' && data.source?.kind === 'user') {
           privateReply = true;
@@ -82,15 +91,20 @@ window.__ModuleLoader__.load({
         // personal messages. Project only successful, explicitly addressed replies.
         if (notice?.active && data.turn === notice.turn && (surfaceOp == null || surfaceOp === 'append')) {
           if (type === 'tool/call' && data.name === 'club_reply_owner' && data.callId) {
-            notice.calls.add(data.callId);
+            notice.calls.set(data.callId, ++notice.order);
           }
-          if (type === 'tool/result' && notice.calls.delete(data.message?.toolCallId)) {
+          if (type === 'tool/result') {
+            // Use invocation order: a slow earlier call must not undo a correction.
+            const callId = data.message?.toolCallId;
+            const order = notice.calls.get(callId);
+            notice.calls.delete(callId);
             const meta = data.meta;
-            if (!data.message.isError && meta?.kind === 'nexus-owner-reply' &&
+            if (order > notice.accepted && !data.message.isError && meta?.kind === 'nexus-owner-reply' &&
                 (isUuid(meta.conversationId) || (meta.handoff === true && meta.conversationId === '')) &&
                 isUuid(meta.sourceId) &&
                 typeof meta.text === 'string' && meta.text.trim() && meta.text.length <= textPartSize) {
-              notice.reply ??= meta;
+              notice.accepted = order;
+              notice.reply = meta;
             }
           }
         }
@@ -102,15 +116,14 @@ window.__ModuleLoader__.load({
 
         let author;
         let text;
-        let replyKey;
+        let reply;
         if (type === 'user/message' && data.source?.kind === 'user'
             && (surfaceOp === 'append' || surfaceOp === undefined)) {
           author = 'human';
           text = textOf(data.content);
         } else if (type === 'turn/end') {
           if (notice?.reply && notice.turn === data.turn && data.reason?.kind === 'completed') {
-            const reply = notice.reply;
-            replyKey = reply.conversationId + ':' + reply.sourceId;
+            reply = notice.reply;
             author = 'agent';
             text = reply.text;
           }
@@ -128,13 +141,19 @@ window.__ModuleLoader__.load({
         if (!author || !text?.trim() || !Number.isSafeInteger(seq)) return;
         const createdAt = new Date(time);
         if (Number.isNaN(createdAt.valueOf())) return;
-        // Match live delivery and history replay. Retrying a different operation
-        // or the ACK must not republish or replace an already delivered answer.
-        if (replyKey) {
-          if (shownReplies.has(replyKey)) return;
-          shownReplies.add(replyKey);
-          publish({ type: 'host-entry', seq, author, created_at: createdAt.toISOString(),
-            ownerReply: true, part: 0, last: true, text });
+        if (reply) {
+          // The first completed turn fixes the timeline position. A later revision
+          // of this source replaces its text without changing the original date.
+          const { conversationId, sourceId } = reply;
+          const key = conversationId + ':' + sourceId;
+          const previous = shownReplies.get(key);
+          if (previous && seq <= previous.replyRevision) return;
+          const entry = { seq: previous?.seq ?? seq, created_at: previous?.created_at ?? createdAt.toISOString(),
+            replyRevision: seq, text };
+          shownReplies.set(key, entry);
+          if (previous?.text === text) return;
+          publish({ type: 'host-entry', ...entry, author, conversationId, sourceId,
+            ownerReply: true, part: 0, last: true });
           return;
         }
         for (let offset = 0; offset < text.length; offset += textPartSize) {
@@ -429,6 +448,15 @@ window.__ModuleLoader__.load({
           const report = JSON.parse(text);
           if (report?.format !== 'nexus-club-diagnostics' || report.version !== 1 ||
               report.conversationId !== basename[1]) return respond(status);
+          // The bridge keeps its strict legacy basename. Only the native suggestion
+          // includes the verified report scope. Older combined reports have none.
+          if (report.scope !== undefined) {
+            const allowed = report.conversationId.startsWith('personal-')
+              ? report.scope === 'personal'
+              : report.scope === 'real-space' || report.scope === 'subspace';
+            if (!allowed) return respond(status);
+            name = name.replace('.json', `-${report.scope}.json`);
+          }
           url = window.URL.createObjectURL(blob);
           const result = await fileActions.save({ url, name, mediaType: 'application/json', mode: 'saveAs' });
           if (result?.status === 'saved' || result?.status === 'cancelled') status = result.status;
@@ -441,21 +469,50 @@ window.__ModuleLoader__.load({
         respond(status);
       }
 
+      function unbind(bound) {
+        if (bound.signingOut) return;
+        bound.signingOut = true;
+        bound.networkReady = false;
+        bound.networkPending = false;
+        // A worker may still be running while ensureSession is pending.
+        const sessionId = bound.sessionId ?? savedBookmark(bound);
+        if (networkClient && sessionPattern.test(sessionId)) {
+          bound.sessionId = sessionId;
+          void networkClient(window, bound, 'network-unbind').catch(() => {});
+        }
+      }
+
+      function detach(bound) {
+        publish(bound, { type: 'detached' });
+        binding = undefined;
+        bound.controller.abort();
+      }
+
       function receive({ source, origin, data }) {
         if (source !== frame.contentWindow || !origins.has(origin) || data?.channel !== personalAgentChannel
             || typeof data.accountId !== 'string' || !accountPattern.test(data.accountId)) return;
 
         if (data.type === 'hello') {
+          const closing = data.signingOut === true;
+          if (closing && data.pageId === undefined) return;
           if (data.pageId !== undefined) {
             if (typeof data.pageId !== 'string' || !uuidPattern.test(data.pageId)) return;
             if (binding?.pageId === data.pageId && binding.source === source && binding.origin === origin
-                && binding.accountId === data.accountId) return;
+                && binding.accountId === data.accountId) {
+              if (closing) {
+                // The iframe may disappear before it gets our first reply.
+                publish(binding, { type: 'available', network: Boolean(networkClient) });
+                unbind(binding);
+                detach(binding);
+              }
+              return;
+            }
+            if (closing && binding) return;
           }
           binding?.controller.abort();
           const controller = new AbortController();
           binding = {
-            // Use the panel's clock, never a timestamp supplied by the embedded page.
-            openedAt: performance.timeOrigin + performance.now(),
+            generation: nextPanelGeneration(),
             source, origin, controller, signal: controller.signal, pending: new Set(), contextReads: new Map(),
             collaborationRequests: new Set(), diagnostics: [],
             accountId: data.accountId, channelId: window.crypto.randomUUID(), pageId: data.pageId,
@@ -466,12 +523,16 @@ window.__ModuleLoader__.load({
             ...(networkClient ? { network: true } : {}),
             ...(canSaveDiagnostics ? { saveDiagnostics: true } : {}),
             ...(pluginVersion === undefined ? {} : { pluginVersion }) });
-          if (supported && savedBookmark(binding) !== null) void connect(binding);
+          if (closing) {
+            unbind(binding);
+            detach(binding);
+          } else if (supported && savedBookmark(binding) !== null) void connect(binding);
           return;
         }
 
         if (!binding || binding.origin !== origin || binding.source !== source
             || binding.accountId !== data.accountId || binding.channelId !== data.channelId) return;
+        if (binding.signingOut && data.type !== 'detach') return;
 
         if (networkClient && binding.pageId && data.pageId === binding.pageId) {
           const bound = binding;
@@ -486,22 +547,12 @@ window.__ModuleLoader__.load({
             return;
           }
           if (data.type === 'network-unbind') {
-            bound.networkReady = false;
-            bound.networkPending = false;
-            // The previous worker may still be running while ensureSession is pending.
-            const sessionId = bound.sessionId ?? savedBookmark(bound);
-            if (sessionPattern.test(sessionId)) {
-              bound.sessionId = sessionId;
-              void networkClient(window, bound, 'network-unbind').catch(() => {});
-            }
+            unbind(bound);
             return;
           }
         }
         if (data.type === 'detach' && binding.pageId && data.pageId === binding.pageId) {
-          const detached = binding;
-          publish(detached, { type: 'detached' });
-          binding = undefined;
-          detached.controller.abort();
+          detach(binding);
         } else if (data.type === 'attach') {
           void connect(binding);
         } else if (data.type === 'context-result' && binding.pageId && data.pageId === binding.pageId) {
@@ -589,17 +640,33 @@ window.__ModuleLoader__.load({
     async function networkClient(window, binding, operation, extra = {}, onProgress) {
       const { accountId, sessionId, origin } = binding
       const post = clubHostPost(window)
-      const send = (op, args) => post({ ...args, operation: op, accountId, sessionId, origin },
+      const send = (op, args) => post({ ...args, operation: op, accountId, sessionId, origin, generation: binding.generation },
         op === 'network-unbind' ? AbortSignal.timeout(4000)
           : AbortSignal.any([binding.signal, AbortSignal.timeout(20000)]))
       if (operation === 'network-unbind') {
         const initId = binding.initialization?.id
         binding.initialization = undefined
-        return send(operation, { initId, openedAt: binding.openedAt })
+        try {
+          return await send(operation, { initId })
+        } catch (error) {
+          // Only retry this idempotent local operation, with the original page
+          // generation. A new login may already have replaced it.
+          if (error?.status < 500) throw error
+          return send(operation, { initId })
+        }
       }
       if (operation !== 'network-grant') return send(operation, extra)
 
       const attempt = binding.initialization = {}
+      try {
+        return await submitGrant(binding, attempt, send, extra, onProgress)
+      } catch (error) {
+        if (binding.initialization === attempt) binding.initialization = undefined
+        throw error
+      }
+    }
+
+    async function submitGrant(binding, attempt, send, extra, onProgress) {
       let after = 0, submit = false, submitted = 0, missed = 0
       while (true) {
         binding.signal.throwIfAborted()
@@ -612,7 +679,7 @@ window.__ModuleLoader__.load({
           } else if (submit) {
             submit = false
             submitted++
-            result = await send(operation, { ...extra, initId, openedAt: binding.openedAt })
+            result = await send('network-grant', { ...extra, initId })
           } else {
             result = await send('network-status', { initId, after })
           }

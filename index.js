@@ -28,7 +28,7 @@ function classify(error) {
 // Only one active Club account in this host profile. Never fall back to the
 // last session for another account. Keep the bearer in process memory only.
 export function apply(ctx) {
-  let current, startup
+  let current, startup, panel
   const reserved = new Map()
   function release(binding) {
     if (binding === current) current = undefined
@@ -129,21 +129,32 @@ export function apply(ctx) {
       const { workspace } = await ctx.workspaceController.create({ path })
       return reply({ workspaceId: workspace.workspaceId })
     }
-    const { sessionId, accountId: owner, origin, grant, initId, openedAt } = packet
+    const { sessionId, accountId: owner, origin, grant, initId, generation } = packet
     if (typeof sessionId !== 'string' || !sessionIdPattern.test(sessionId) ||
         typeof owner !== 'string' || !accountPattern.test(owner)) return failure(400)
+    if (generation !== undefined && (!Number.isSafeInteger(generation) || generation < 1)) return failure(400)
     const matches = item => item && item.sessionId === sessionId && item.owner === owner && item.origin === origin
     const match = matches(current)
-    const active = matches(startup) && startup.id === initId
+    const active = matches(startup) && startup.id === initId && startup.generation === generation
+    // The current page outlives its short-lived grant reservation. A refresh
+    // advances the generation without cancelling a working background agent.
+    const samePanel = matches(panel) && generation === panel.generation
+    const newer = generation !== undefined && (!panel || generation > panel.generation)
+    const stale = panel && !newer && (!samePanel || panel.closed)
     for (const [id, item] of reserved) if (item.expires <= Date.now()) reserved.delete(id)
-    const unused = matches(reserved.get(initId))
+    const reservation = reserved.get(initId)
+    const unused = matches(reservation) && reservation.generation === generation
     if (packet.operation === 'network-status') {
+      // The panel adapter and worker ship together. A stale adapter using
+      // openedAt cannot safely participate in this reservation protocol.
+      if (generation === undefined || stale) return failure(409)
       // Reserve an ID without replacing a working binding. A delayed request
       // cannot re-create an ID already revoked, consumed or superseded.
       if (packet.start === true && initId === undefined) {
+        if (newer) panel = { owner, sessionId, origin, generation }
         const id = randomUUID()
         if (reserved.size >= 8) reserved.delete(reserved.keys().next().value)
-        reserved.set(id, { owner, sessionId, origin, expires: Date.now() + 120000 })
+        reserved.set(id, { owner, sessionId, origin, generation, expires: Date.now() + 120000 })
         return reply({ initId: id })
       }
       if (unused) return reply({ outcome: 'missing' })
@@ -151,12 +162,14 @@ export function apply(ctx) {
       return observe(startup, packet.after)
     }
     if (packet.operation === 'network-unbind') {
-      if (unused) reserved.delete(initId)
-      // A reloaded panel can log out before its replacement grant arrives.
-      // An old panel must never detach a later login in the same Session.
-      const newerPanel = (initId === undefined || unused) && matches(startup) &&
-        Number.isFinite(openedAt) && openedAt > startup.openedAt
-      if (!active && !newerPanel) return reply({ ok: true })
+      if (stale || (!matches(startup) && !matches(panel))) return reply({ ok: true })
+      if (generation !== undefined) {
+        // Fence delayed grants even if logout precedes the first credential,
+        // or the new page lost its initId before finishing a reconnect.
+        panel = { owner, sessionId, origin, generation, closed: true }
+      } else if (!active) return reply({ ok: true })
+      for (const [id, entry] of reserved) if (matches(entry)) reserved.delete(id)
+      if (!matches(startup)) return reply({ ok: true })
       const revoke = startup.revoke
       cancelStartup()
       const api = match && current.api
@@ -172,6 +185,7 @@ export function apply(ctx) {
       return failure(400)
     }
     if (initId !== undefined && (typeof initId !== 'string' || !roomPattern.test(initId))) return failure(400)
+    if (stale || (generation !== undefined && (!samePanel || !initId))) return failure(409)
     if ([current, startup].some(b => b && b.sessionId === sessionId && b.owner !== owner)) return failure(409)
     if (initId && active && grant.agentId === startup.agentId) return observe(startup)
     // A legacy panel without IDs may renew only a legacy binding.
@@ -185,7 +199,7 @@ export function apply(ctx) {
     }
     cancelStartup()
     if (!match || current.agentId !== grant.agentId) release(current)
-    startup = { owner, sessionId, origin, agentId: grant.agentId, id: initId, openedAt, attempt: 0,
+    startup = { owner, sessionId, origin, agentId: grant.agentId, id: initId, generation, attempt: 0,
       revoke: api, controller: new AbortController(), registrationFailures: 0 }
     void initialize(startup, api)
     return observe(startup)
