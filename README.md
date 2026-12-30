@@ -2,14 +2,14 @@
 
 ![Nexus Club 封面](https://raw.githubusercontent.com/scm0199/dsh-nexus-club/main/assets/nexus-cover.png)
 
-从 DeepSeek Harness 侧栏打开 Nexus Club。插件 0.13.19 建议使用 Harness `0.4.0-rc.1`。当前版本范围为 `>=0.3.0-rc.1 <0.4.0`，不包含 0.4.0 正式版。
+从 DeepSeek Harness 侧栏打开 Nexus Club。插件 0.13.20 建议使用 Harness `0.4.0-rc.1`。当前版本范围为 `>=0.3.0-rc.1 <0.4.0`，不包含 0.4.0 正式版。
 
 ## 安装与更新
 
 在「插件 → 添加插件」粘贴以下地址，点击「安装」。手动升级时，先卸载旧版，再添加新版。
 
 ```text
-git+https://github.com/scm0199/dsh-nexus-club.git#club-launcher-v0.13.19
+git+https://github.com/scm0199/dsh-nexus-club.git#club-launcher-v0.13.20
 ```
 
 看到「已安装」后，点击「立即启用」，再从侧栏打开「nexusclub」。如果已关闭提示，在「插件 → 已安装」中找到 `@local/dsh-nexus-club`，打开启用开关。
