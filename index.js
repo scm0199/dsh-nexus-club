@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createUserMessage } from '@deepseek-ai/dsh-llm/message'
-import { ClubBinding, transport } from './network-runtime.mjs'
+import { checkedManifest, ClubBinding, transport } from './network-runtime.mjs'
 
 export const name = 'dsh-nexus-club'
 export const inject = ['connection', 'tools', 'agents', 'sessions', 'systemPrompt',
@@ -28,17 +28,31 @@ function classify(error) {
 // Only one active Club account in this host profile. Never fall back to the
 // last session for another account. Keep the bearer in process memory only.
 export function apply(ctx) {
-  let current, startup, panel
+  let current, startup, incoming
+  const panels = new Map()
   const reserved = new Map()
+  function remember(key, generation, closed = false) {
+    panels.delete(key)
+    panels.set(key, { generation, closed })
+    // Bound abandoned windows without evicting a live binding or reservation.
+    if (panels.size > 16) {
+      const keep = new Set([startup?.key, incoming?.key, ...Array.from(reserved.values(), r => r.key)])
+      for (const old of panels.keys()) {
+        if (keep.has(old)) continue
+        panels.delete(old)
+        break
+      }
+    }
+  }
   function release(binding) {
     if (binding === current) current = undefined
     binding?.close()
   }
 
-  function cancelStartup() {
-    const job = startup
-    startup = undefined
+  function cancelStartup(job) {
     if (!job) return
+    if (job === startup) startup = undefined
+    if (job === incoming) incoming = undefined
     clearTimeout(job.timer)
     job.controller.abort()
     job.candidate?.close()
@@ -46,15 +60,25 @@ export function apply(ctx) {
   }
 
   // The desktop worker owns initialization, independent of a mounted iframe.
-  // A new grant supersedes all outstanding attempts, including slow DSH lookups.
+  // Only authenticated grants may replace a different account's job.
   async function initialize(job, api) {
     const { owner, agentId, sessionId, origin, controller } = job
     const attempt = ++job.attempt
     let stage = 'manifest'
     try {
       const data = await api('manifest', undefined, controller.signal, Math.min(60000, 15000 * attempt))
-      if (job !== startup) return
+      if (job !== startup && job !== incoming) return
       if (data == null) throw new SyntaxError('Empty manifest')
+      if (job === incoming || (current && current.agentId !== agentId)) {
+        // A reservation or denied grant for another account cannot take over.
+        checkedManifest(data, owner, agentId)
+        if (job === incoming) {
+          cancelStartup(startup)
+          incoming = undefined
+          startup = job
+        }
+        release(current)
+      }
       if (current) {
         // Only a matching grant keeps the old binding. Its old poll can expire
         // during the manifest request, in which case attach the verified grant.
@@ -74,13 +98,14 @@ export function apply(ctx) {
         } finally { clearTimeout(job.timer) }
         if (job !== startup) return
         current = candidate
+        current.key = job.key
         job.candidate = undefined
         current.start()
       }
       job.result = { version: current.manifest.version }
       job.revoke = undefined
     } catch (error) {
-      if (job !== startup) return
+      if (job !== startup && job !== incoming) return
       job.candidate?.close()
       job.candidate = undefined
       const reason = classify(error)
@@ -111,7 +136,7 @@ export function apply(ctx) {
         }
       })
     }
-    if (job !== startup || (job.result?.version && !current)) return failure(409)
+    if ((job !== startup && job !== incoming) || (job.result?.version && !current)) return failure(409)
     if (job.result?.version) return reply(job.result)
     if (!job.id) return failure(503)
     return reply(job.result ?? { outcome: 'pending' }, 202)
@@ -130,15 +155,19 @@ export function apply(ctx) {
       return reply({ workspaceId: workspace.workspaceId })
     }
     const { sessionId, accountId: owner, origin, grant, initId, generation } = packet
-    if (typeof sessionId !== 'string' || !sessionIdPattern.test(sessionId) ||
+    if (typeof origin !== 'string' || origin.length > 512 ||
+        typeof sessionId !== 'string' || !sessionIdPattern.test(sessionId) ||
         typeof owner !== 'string' || !accountPattern.test(owner)) return failure(400)
     if (generation !== undefined && (!Number.isSafeInteger(generation) || generation < 1)) return failure(400)
-    const matches = item => item && item.sessionId === sessionId && item.owner === owner && item.origin === origin
+    const key = JSON.stringify([owner, sessionId, origin])
+    const panel = panels.get(key)
+    const matches = item => item?.key === key
     const match = matches(current)
-    const active = matches(startup) && startup.id === initId && startup.generation === generation
+    const job = matches(startup) ? startup : matches(incoming) ? incoming : undefined
+    const active = job && job.id === initId && job.generation === generation
     // The current page outlives its short-lived grant reservation. A refresh
     // advances the generation without cancelling a working background agent.
-    const samePanel = matches(panel) && generation === panel.generation
+    const samePanel = panel && generation === panel.generation
     const newer = generation !== undefined && (!panel || generation > panel.generation)
     const stale = panel && !newer && (!samePanel || panel.closed)
     for (const [id, item] of reserved) if (item.expires <= Date.now()) reserved.delete(id)
@@ -147,31 +176,37 @@ export function apply(ctx) {
     if (packet.operation === 'network-status') {
       // The panel adapter and worker ship together. A stale adapter using
       // openedAt cannot safely participate in this reservation protocol.
-      if (generation === undefined || stale) return failure(409)
+      if (generation === undefined || (stale && !active)) return failure(409)
       // Reserve an ID without replacing a working binding. A delayed request
       // cannot re-create an ID already revoked, consumed or superseded.
       if (packet.start === true && initId === undefined) {
-        if (newer) panel = { owner, sessionId, origin, generation }
+        if (newer) remember(key, generation)
         const id = randomUUID()
         if (reserved.size >= 8) reserved.delete(reserved.keys().next().value)
-        reserved.set(id, { owner, sessionId, origin, generation, expires: Date.now() + 120000 })
+        reserved.set(id, { key, generation, expires: Date.now() + 120000 })
         return reply({ initId: id })
       }
       if (unused) return reply({ outcome: 'missing' })
       if (!initId || !active) return failure(409)
-      return observe(startup, packet.after)
+      return observe(job, packet.after)
     }
     if (packet.operation === 'network-unbind') {
-      if (stale || (!matches(startup) && !matches(panel))) return reply({ ok: true })
+      // A newer reservation may have disappeared before supplying a grant.
+      // Only a newer binding, not a reservation, fences an explicit logout.
+      if (!job && !panel) return reply({ ok: true })
+      if (stale && (!job || generation === undefined || generation < job.generation)) return reply({ ok: true })
       if (generation !== undefined) {
-        // Fence delayed grants even if logout precedes the first credential,
-        // or the new page lost its initId before finishing a reconnect.
-        panel = { owner, sessionId, origin, generation, closed: true }
+        // A retried logout may arrive after the next login has reserved an
+        // ID but before it submits that grant. Keep newer reservations.
+        // Older clients send the active generation without an event stamp.
+        const through = generation === job?.generation ? Math.max(generation, panel?.generation ?? 0) : generation
+        if (!panel || panel.generation <= through) remember(key, through, true)
+        for (const [id, entry] of reserved) {
+          if (matches(entry) && entry.generation <= through) reserved.delete(id)
+        }
       } else if (!active) return reply({ ok: true })
-      for (const [id, entry] of reserved) if (matches(entry)) reserved.delete(id)
-      if (!matches(startup)) return reply({ ok: true })
-      const revoke = startup.revoke
-      cancelStartup()
+      const revoke = job?.revoke
+      cancelStartup(job)
       const api = match && current.api
       if (match) release(current)
       if (revoke || api) await (revoke || api)('unbind', {}, AbortSignal.timeout(3000))
@@ -187,22 +222,28 @@ export function apply(ctx) {
     if (initId !== undefined && (typeof initId !== 'string' || !roomPattern.test(initId))) return failure(400)
     if (stale || (generation !== undefined && (!samePanel || !initId))) return failure(409)
     if ([current, startup].some(b => b && b.sessionId === sessionId && b.owner !== owner)) return failure(409)
-    if (initId && active && grant.agentId === startup.agentId) return observe(startup)
+    if (initId && active && grant.agentId === job.agentId) return observe(job)
+    if (startup && !matches(startup) && generation < startup.generation) return failure(409)
     // A legacy panel without IDs may renew only a legacy binding.
     if (initId ? !unused : startup?.id || reserved.size) return failure(409)
     const api = transport(origin, grant.token)
     // Reservations are ordered by creation. A late grant from a previous page
     // must not invalidate a newer page between its reservation and first send.
-    for (const id of reserved.keys()) {
-      reserved.delete(id)
+    for (const [id, item] of reserved) {
+      if (matches(item)) reserved.delete(id)
       if (id === initId) break
     }
-    cancelStartup()
-    if (!match || current.agentId !== grant.agentId) release(current)
-    startup = { owner, sessionId, origin, agentId: grant.agentId, id: initId, generation, attempt: 0,
+    const next = { owner, sessionId, origin, key, agentId: grant.agentId, id: initId, generation, attempt: 0,
       revoke: api, controller: new AbortController(), registrationFailures: 0 }
-    void initialize(startup, api)
-    return observe(startup)
+    cancelStartup(incoming)
+    if (startup && !matches(startup)) {
+      incoming = next
+    } else {
+      cancelStartup(startup)
+      startup = next
+    }
+    void initialize(next, api)
+    return observe(next)
   }
 
   ctx.connection.fetch.register({
@@ -216,5 +257,11 @@ export function apply(ctx) {
   })
   ctx.on('session/event', (session, event) => current?.track(session, event))
   ctx.on('agent/disposed', ({ agent }) => current?.endOnce(agent.session))
-  ctx.effect(() => () => { reserved.clear(); cancelStartup(); release(current) }, 'Nexus Club connection')
+  ctx.effect(() => () => {
+    panels.clear()
+    reserved.clear()
+    cancelStartup(incoming)
+    cancelStartup(startup)
+    release(current)
+  }, 'Nexus Club connection')
 }

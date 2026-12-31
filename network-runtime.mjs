@@ -157,7 +157,7 @@ export class NoticeQueue {
   }
 }
 
-function checkedManifest(data, owner, agentId) {
+export function checkedManifest(data, owner, agentId) {
   if (data?.owner !== owner || data.agentId !== agentId || !data.version ||
       !Array.isArray(data.protocols) || data.protocols.length < 4 ||
       !data.protocols.every(p => typeof p?.name === 'string' && typeof p.text === 'string' && p.text.trim()) ||
@@ -387,7 +387,7 @@ const traceErrors = new Set([
   'invalid_confirmation', 'invalid_context_query', 'invalid_decision', 'invalid_history_ref',
   'invalid_initiative', 'invalid_node', 'invalid_observation', 'invalid_owner_request', 'invalid_owner_source',
   'invalid_peer', 'invalid_proposal', 'invalid_receipt', 'invalid_reference', 'invalid_relation',
-  'invalid_request', 'invalid_review', 'invalid_revision', 'invalid_save', 'invalid_scope', 'invalid_snapshot',
+  'invalid_request', 'invalid_result', 'invalid_review', 'invalid_revision', 'invalid_save', 'invalid_scope', 'invalid_snapshot',
   'invalid_source', 'invalid_topic', 'joint_result_correction', 'missing_previous', 'missing_reason',
   'missing_receipt', 'not_authorized', 'not_bound', 'not_own_message', 'operation_failed',
   'owner_approval_required', 'private_confirmation', 'proposal_required', 'receipt_conflict',

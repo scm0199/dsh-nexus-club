@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useLayoutEffect, useRef } = require('react');
     const panelId = 'dsh-nexus-club';
     const panelLabel = 'nexusclub';
-    const pluginVersion = "0.13.21";
+    const pluginVersion = "0.13.22";
     const defaultOrigin = 'https://47.82.182.133';
     const allowedOrigins = [defaultOrigin, 'https://47.82.182.133:8443'];
     const accountUrl = defaultOrigin + '/account?host=dsh';
@@ -478,6 +478,9 @@ window.__ModuleLoader__.load({
         const sessionId = bound.sessionId ?? savedBookmark(bound);
         if (networkClient && sessionPattern.test(sessionId)) {
           bound.sessionId = sessionId;
+          // Order the explicit sign-out itself, not the opening of its window.
+          // Retransmissions keep this value, so they cannot revoke a later login.
+          bound.generation = nextPanelGeneration();
           void networkClient(window, bound, 'network-unbind').catch(() => {});
         }
       }
